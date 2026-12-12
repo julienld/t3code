@@ -145,12 +145,17 @@ jobs:
       - name: Test browser routing and permission checks
         working-directory: apps/server
         run: |
-          node ../../node_modules/vite-plus/bin/vp test run --config vite.config.ts src/provider/CodexDeveloperInstructions.test.ts src/mcp/McpToolAccess.test.ts
+          node ../../node_modules/vite-plus/bin/vp test run --config vite.config.ts src/provider/CodexDeveloperInstructions.test.ts src/provider/NamedBrowserRouting.test.ts src/mcp/McpToolAccess.test.ts
 
       - name: Test Windows worktree recovery
         working-directory: apps/server
         run: |
-          node ../../node_modules/vite-plus/bin/vp test run --config vite.config.ts src/orchestration-v2/ProviderTurnStartService.test.ts -t 'restores into a leftover worktree folder'
+          $test = 'src/orchestration-v2/ProviderTurnStartService.test.ts'
+          $pattern = 'recovers the local or newest pushed thread tip|restores into a leftover worktree folder'
+          if (!(Select-String -LiteralPath $test -Pattern $pattern -Quiet)) {
+            throw 'Locate the upstream Windows worktree recovery test before publishing'
+          }
+          node ../../node_modules/vite-plus/bin/vp test run --config vite.config.ts $test -t $pattern
 
       - name: Build the Windows x64 server
         env:
