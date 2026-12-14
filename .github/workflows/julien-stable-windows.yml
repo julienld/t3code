@@ -150,7 +150,7 @@ jobs:
       - name: Test Windows worktree recovery
         working-directory: apps/server
         run: |
-          $test = 'src/orchestration-v2/ProviderTurnStartService.test.ts'
+          $test = 'src/orchestration-v2/ProviderTurnStartWorkspace.test.ts'
           $pattern = 'recovers the local or newest pushed thread tip|restores into a leftover worktree folder'
           if (!(Select-String -LiteralPath $test -Pattern $pattern -Quiet)) {
             throw 'Locate the upstream Windows worktree recovery test before publishing'
