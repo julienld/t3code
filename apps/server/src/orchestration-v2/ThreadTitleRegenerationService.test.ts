@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CommandId,
   type ChatAttachment,
+  ChatAttachmentId,
   EventId,
   MessageId,
   ProjectId,
@@ -14,6 +15,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -50,6 +52,7 @@ const adapter = {
 function makeHarness(
   options: {
     readonly generateTitle?: TextGeneration.TextGeneration["Service"]["generateThreadTitle"];
+    readonly provider?: ProviderAdapter.ProviderAdapter["Service"];
   } = {},
 ) {
   const layerDatabase = SqlitePersistence.layerMemory;
@@ -58,7 +61,7 @@ function makeHarness(
   );
   const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
     { name: "thread-title-regeneration" },
-    ProviderAdapterRegistry.layerFromAdapters([adapter]),
+    ProviderAdapterRegistry.layerFromAdapters([options.provider ?? adapter]),
     {
       databaseLayer: layerDatabase,
       runEffectWorker: false,
@@ -520,6 +523,167 @@ describe("ThreadTitleRegenerationService", () => {
           assert.notInclude(call?.forkSource?.history, "Rolled back attempt");
           const fork = yield* threads.getThreadRecords(forkThreadId, []);
           assert.equal(fork.thread.title, "Generated title");
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect(
+    "uses the original user WAV once per title request, including after a lost worker",
+    () =>
+      Effect.gen(function* () {
+        const harness = makeHarness({
+          generateTitle: () =>
+            Effect.fail(
+              new TextGenerationError({
+                operation: "generateThreadTitle",
+                detail: "temporarily unavailable",
+              }),
+            ),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadTitleRegeneration.ThreadTitleRegenerationService;
+          const threads = yield* ThreadManagement.ThreadManagementService;
+          const threadId = yield* createThread({ command: "voice-create", thread: "voice-test" });
+          const messageId = MessageId.make("voice-message");
+          const requestId = CommandId.make("voice-dispatch");
+          const attachment = {
+            type: "file" as const,
+            id: ChatAttachmentId.make("voice-test-00000000-0000-4000-8000-000000000000-wav"),
+            name: "recording-1234567890123.wav",
+            mimeType: "audio/wav",
+            sizeBytes: 32044,
+          };
+          yield* threads.dispatch({
+            type: "message.dispatch",
+            commandId: requestId,
+            threadId,
+            messageId,
+            titleSeed: "Seed title",
+            text: "",
+            attachments: [attachment],
+            modelSelection,
+            dispatchMode: { type: "defer_start" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const kind = { type: "initial" as const, messageId };
+          yield* service.execute({ threadId, requestId, kind });
+          const regenerate = yield* armRegeneration({ threadId, command: "voice-regenerate" });
+          yield* service.execute({ threadId, requestId: regenerate, kind: { type: "regenerate" } });
+          const replay = yield* armRegeneration({ threadId, command: "voice-replay" });
+          yield* service.execute({
+            threadId,
+            requestId: replay,
+            kind: { type: "regenerate" },
+            replay: true,
+          });
+          assert.equal(harness.generateThreadTitle.mock.calls.length, 2);
+          for (const [input] of harness.generateThreadTitle.mock.calls)
+            assert.deepEqual(input?.audio, { attachment, modelSelection });
+          assert.equal((yield* threads.getThreadRecords(threadId, [])).thread.title, "Seed title");
+        }).pipe(Effect.provide(harness.layer));
+      }),
+  );
+
+  it.effect.each(["reply", "title"] as const)(
+    "keeps one audio title on a desktop voice-only launch when the %s arrives first",
+    (first) =>
+      Effect.gen(function* () {
+        const checked = yield* Deferred.make<void>();
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const harness = makeHarness({
+          provider: {
+            ...adapter,
+            supportsAudioTitles: () => Deferred.succeed(checked, undefined).pipe(Effect.as(true)),
+          },
+          generateTitle: () =>
+            Deferred.succeed(started, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.as({ title: "Garden watering" }),
+            ),
+        });
+        yield* Effect.gen(function* () {
+          const threads = yield* ThreadManagement.ThreadManagementService;
+          const service = yield* ThreadTitleRegeneration.ThreadTitleRegenerationService;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const sink = yield* EventSink.EventSinkV2;
+          const threadId = ThreadId.make("voice");
+          const messageId = MessageId.make("opening");
+          const requestId = CommandId.make("launch");
+          const attachment = {
+            type: "file" as const,
+            id: ChatAttachmentId.make("voice-00000000-0000-4000-8000-000000000000-wav"),
+            name: "Voice.wav",
+            mimeType: "audio/wav",
+            sizeBytes: 32044,
+          };
+          yield* threads.dispatch({
+            type: "thread.create",
+            threadId,
+            projectId,
+            commandId: requestId,
+            title: "Voice",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+            initialMessage: {
+              messageId,
+              titleSeed: "Voice",
+              text: "",
+              attachments: [attachment],
+              workspaceStrategy: { type: "root" },
+            },
+          });
+          const launch = yield* threads.getThreadRecords(threadId, ["runs"]);
+          assert.equal(launch.thread.titleRegeneration?.requestId, requestId);
+          const [run] = launch.runs;
+          if (!run) return yield* Effect.die(new Error("Missing voice run."));
+          const title = yield* service
+            .execute({
+              threadId,
+              requestId,
+              kind: { type: "initial", messageId },
+            })
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(started);
+          const finish = Deferred.succeed(release, undefined).pipe(
+            Effect.andThen(Fiber.join(title)),
+          );
+          if (first === "title") yield* finish;
+          const now = yield* DateTime.now;
+          yield* sink.write({
+            commandId: CommandId.make("completed"),
+            events: [
+              {
+                id: EventId.make("completed"),
+                type: "run.updated",
+                threadId,
+                runId: run.id,
+                occurredAt: now,
+                payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+              },
+            ],
+          });
+          yield* Deferred.await(checked);
+          if (first === "reply") yield* finish;
+          assert.equal(harness.generateThreadTitle.mock.calls.length, 1);
+          assert.deepInclude(harness.generateThreadTitle.mock.calls[0]?.[0], {
+            message: "",
+            audio: { attachment, modelSelection },
+          });
+          const { thread } = yield* threads.getThreadRecords(threadId, []);
+          assert.equal(thread.title, "Garden watering");
+          assert.isNotOk(thread.titleRegeneration);
+          assert.equal(
+            (yield* outbox.listByCommandId(CommandId.make(`command:voice-thread-title:${run.id}`)))
+              .length,
+            0,
+          );
         }).pipe(Effect.provide(harness.layer));
       }),
   );

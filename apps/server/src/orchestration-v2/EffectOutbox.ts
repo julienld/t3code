@@ -137,7 +137,10 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     type: Schema.Literal("thread-title.generate"),
     kind: Schema.Union([
       Schema.Struct({ type: Schema.Literal("initial"), messageId: MessageId }),
-      Schema.Struct({ type: Schema.Literal("regenerate") }),
+      Schema.Struct({
+        type: Schema.Literal("regenerate"),
+        textOnly: Schema.optionalKey(Schema.Boolean),
+      }),
     ]),
   }),
   Schema.Struct({

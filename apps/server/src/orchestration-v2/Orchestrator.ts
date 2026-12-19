@@ -865,7 +865,7 @@ function pendingThreadTitleGenerationEffect(
   threadId: ThreadId,
   kind:
     | { readonly type: "initial"; readonly messageId: MessageId }
-    | { readonly type: "regenerate" },
+    | { readonly type: "regenerate"; readonly textOnly?: boolean },
 ): PendingOrchestrationEffectV2 {
   return {
     id: `effect:${commandId}:thread-title.generate`,
@@ -3969,15 +3969,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
-  // The title model cannot hear a voice message, so a thread opened by one is named from metadata
-  // alone. Once the first reply shows what was asked, title the thread again from the conversation.
+  // Text-only title generators need the first reply to identify a voice request.
   const retitleVoiceThread = Effect.fn("Orchestrator.retitleVoiceThread")(function* (
     threadId: ThreadId,
     run: OrchestrationV2Run,
   ) {
     if (run.status !== "completed" || run.ordinal !== 1) return;
     const commandId = CommandId.make(`command:voice-thread-title:${run.id}`);
-    const effect = pendingThreadTitleGenerationEffect(commandId, threadId, { type: "regenerate" });
+    const effect = pendingThreadTitleGenerationEffect(commandId, threadId, {
+      type: "regenerate",
+      textOnly: true,
+    });
     if (Option.isSome(yield* effectOutbox.get(effect.id))) return;
     const { thread, messages } = yield* projectionStore.getThreadRecords(threadId, ["messages"], {
       messageIds: [run.userMessageId],
@@ -3988,6 +3990,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       message.attachments.length === 0 ||
       !message.attachments.every((attachment) => voiceMessageDuration(attachment) !== null)
     )
+      return;
+    const adapter = yield* providerAdapters.get(run.providerInstanceId);
+    if (yield* adapter.supportsAudioTitles?.(run.modelSelection.model) ?? Effect.succeed(false))
       return;
     // The composer puts an inline chip for each recording in the text; only those count as empty.
     const voiceIds = new Set(message.attachments.map((attachment) => attachment.id));

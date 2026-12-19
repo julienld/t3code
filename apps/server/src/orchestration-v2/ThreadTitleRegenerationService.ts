@@ -22,6 +22,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
 import * as ServerSettings from "../serverSettings.ts";
+import { attachmentFileExtension } from "../attachmentStore.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import type { OrchestratorV2Error } from "./Orchestrator.ts";
 import * as ProjectStore from "./ProjectStore.ts";
@@ -37,9 +38,10 @@ export class ThreadTitleRegenerationService extends Context.Service<
     readonly execute: (input: {
       readonly threadId: ThreadId;
       readonly requestId: CommandId;
+      readonly replay?: boolean;
       readonly kind:
         | { readonly type: "initial"; readonly messageId: MessageId }
-        | { readonly type: "regenerate" };
+        | { readonly type: "regenerate"; readonly textOnly?: boolean };
     }) => Effect.Effect<
       void,
       | OrchestratorV2Error
@@ -156,6 +158,7 @@ const make = Effect.gen(function* () {
   const execute: ThreadTitleRegenerationService["Service"]["execute"] = Effect.fn(
     "ThreadTitleRegenerationService.execute",
   )(function* (input) {
+    let audioAttempted = false;
     const outcome: Outcome | { readonly status: "stale" } = yield* Effect.gen(function* () {
       const projection = yield* threads.getThreadRecords(
         input.threadId,
@@ -222,11 +225,42 @@ const make = Effect.gen(function* () {
       const worktreeExists =
         worktreePath !== null &&
         (yield* fileSystem.exists(worktreePath).pipe(Effect.orElseSucceed(() => false)));
+      const isWav = (attachment: ChatAttachment) =>
+        attachment.type === "file" && attachmentFileExtension(attachment.name) === ".wav";
+      const wav =
+        input.kind.type === "regenerate" && input.kind.textOnly
+          ? undefined
+          : context.attachments.find(isWav);
+      const source =
+        wav &&
+        projection.messages.find(
+          (message) =>
+            message.role === "user" &&
+            message.createdBy === "user" &&
+            !message.streaming &&
+            message.attachments.some((attachment) => attachment.id === wav.id),
+        );
+      const run = source?.runId
+        ? (yield* threads.getThreadRecords(input.threadId, ["runs"], { runIds: [source.runId] }))
+            .runs[0]
+        : undefined;
+      const audio =
+        wav &&
+        run &&
+        run.userMessageId === source?.id &&
+        run.providerInstanceId === projection.thread.providerInstanceId &&
+        run.modelSelection.instanceId === run.providerInstanceId
+          ? { attachment: wav, modelSelection: run.modelSelection }
+          : undefined;
+      // A lost worker may already have sent the recording.
+      if (audio && input.replay) return { status: "unchanged" as const };
+      audioAttempted = audio !== undefined;
       const result = yield* textGeneration.generateThreadTitle({
         cwd: worktreeExists ? worktreePath : project.value.workspaceRoot,
         message: context.message,
         projectTitle: project.value.title,
-        attachments: context.attachments,
+        attachments: context.attachments.filter((attachment) => !isWav(attachment)),
+        ...(audio ? { audio } : {}),
         ...(input.kind.type === "regenerate" ? { previousTitle: projection.thread.title } : {}),
         ...(inherited === undefined ? {} : { forkSource: inherited }),
         instructions: settings.threadTitleInstructions,
@@ -242,7 +276,7 @@ const make = Effect.gen(function* () {
       Effect.retry({
         times: input.kind.type === "initial" ? 2 : 0,
         schedule: Schedule.exponential("2 seconds"),
-        while: isRetryableFailure,
+        while: (error) => !audioAttempted && isRetryableFailure(error),
       }),
       timeoutResponse({
         operation: "generateThreadTitle",

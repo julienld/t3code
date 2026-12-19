@@ -1,0 +1,88 @@
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import type { ChildProcessSpawner } from "effect/process";
+import { TextGenerationError } from "@t3tools/contracts";
+import { buildCodexInitializeParams } from "../provider/CodexProvider.ts";
+
+const decodeThread = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    thread: Schema.Struct({ id: Schema.String }),
+    model: Schema.String,
+    sandbox: Schema.Struct({ type: Schema.Literal("readOnly") }),
+    approvalPolicy: Schema.Literal("never"),
+  }),
+);
+const decodeTurn = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    turn: Schema.Struct({ id: Schema.String }),
+  }),
+);
+
+// codex exec has no audio flag. Use a fresh stdio client with no T3 bridge or protocol logging.
+export const generate = Effect.fn("CodexAudioTitle.generate")(function* (input: {
+  readonly child: ChildProcessSpawner.ChildProcessHandle;
+  readonly model: string;
+  readonly prompt: string;
+  readonly wav: string;
+  readonly images: ReadonlyArray<string>;
+  readonly outputSchema: unknown;
+}) {
+  const CodexClient = yield* Effect.promise(() => import("effect-codex-app-server/client"));
+  const context = yield* Layer.build(CodexClient.layerChildProcess(input.child));
+  const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
+    Effect.provide(context),
+  );
+  yield* client.request("initialize", buildCodexInitializeParams());
+  yield* client.notify("initialized", undefined);
+  const { thread, model } = yield* client.raw
+    .request("thread/start", {
+      ephemeral: true,
+      threadSource: "thread_title",
+      model: input.model,
+      allowProviderModelFallback: false,
+      approvalPolicy: "never",
+      sandbox: "read-only",
+      environments: [],
+      dynamicTools: [],
+      selectedCapabilityRoots: [],
+    })
+    .pipe(Effect.flatMap(decodeThread));
+  const failed = new TextGenerationError({
+    operation: "generateThreadTitle",
+    detail: "Codex could not generate an audio title.",
+  });
+  if (model !== input.model) return yield* failed;
+
+  const completed = yield* Deferred.make<string, TextGenerationError>();
+  let answer: { turnId: string; text: string } | undefined;
+  yield* client.handleServerNotification("item/completed", ({ threadId, turnId, item }) =>
+    Effect.sync(() => {
+      if (threadId === thread.id && item.type === "agentMessage" && item.phase !== "commentary")
+        answer = { turnId, text: item.text };
+    }),
+  );
+  yield* client.handleServerNotification("turn/completed", ({ threadId, turn }) =>
+    threadId !== thread.id
+      ? Effect.void
+      : (turn.status === "completed"
+          ? Deferred.succeed(completed, turn.id)
+          : Deferred.fail(completed, failed)
+        ).pipe(Effect.asVoid),
+  );
+  const { turn } = yield* client.raw
+    .request("turn/start", {
+      threadId: thread.id,
+      input: [
+        { type: "text", text: input.prompt, text_elements: [] },
+        ...input.images.map((path) => ({ type: "localImage", path })),
+        { type: "localAudio", path: input.wav },
+      ],
+      outputSchema: input.outputSchema,
+    })
+    .pipe(Effect.flatMap(decodeTurn));
+  const id = yield* Deferred.await(completed).pipe(Effect.raceFirst(client.awaitTermination));
+  if (id !== turn.id || answer?.turnId !== id) return yield* failed;
+  return answer.text;
+});

@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
 import {
+  ChatAttachmentId,
   DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
   ProjectId,
   ProviderDriverKind,
@@ -53,11 +54,12 @@ const makeTestOrchestrationAdapter = (instanceId: ProviderInstanceId, driver: Pr
 const makeRecordingTextGeneration = (
   calls: ModelSelection[],
   replyJson: string,
-  options: { readonly investigatesCheckout?: boolean } = {},
+  options: { readonly investigatesCheckout?: boolean; readonly audioCalls?: ModelSelection[] } = {},
 ) => {
   const runner: TextGenerationOperations.Runner = (request) =>
     Effect.sync(() => {
       calls.push(request.modelSelection);
+      if (request.audioAttachment) options.audioCalls?.push(request.modelSelection);
     }).pipe(Effect.andThen(TextGenerationOperations.decodeJsonReply(request, "Test", replyJson)));
   return TextGenerationOperations.fromRunner(
     "Test",
@@ -120,6 +122,8 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
       options: [{ id: "thinking", value: false }],
     };
     const calls: ModelSelection[] = [];
+    const audioCalls: ModelSelection[] = [];
+    const audioSelection = { instanceId: primary, model: "test-audio" };
     const instances: ProviderInstance[] = [primary, fallback].map((instanceId) => {
       const driver = ProviderDriverKind.make(instanceId === primary ? "codex" : "claudeAgent");
       const snapshot: ServerProvider = {
@@ -131,7 +135,18 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
         auth: { status: "authenticated" },
         version: null,
         checkedAt: "1970-01-01T00:00:00Z",
-        models: [],
+        models:
+          instanceId === primary
+            ? [
+                {
+                  slug: audioSelection.model,
+                  name: audioSelection.model,
+                  isCustom: false,
+                  capabilities: null,
+                  supportsAudioInput: true,
+                },
+              ]
+            : [],
         slashCommands: [],
         skills: [],
         ...(primaryState === "pending" && instanceId === primary
@@ -173,10 +188,15 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
         displayName: undefined,
         enabled: true,
         snapshot: makeStaticSnapshot(snapshot),
-        orchestrationAdapter: makeTestOrchestrationAdapter(instanceId, driver),
+        orchestrationAdapter: {
+          ...makeTestOrchestrationAdapter(instanceId, driver),
+          supportsAudioTitles: (model: string) =>
+            Effect.succeed(instanceId === primary && model === audioSelection.model),
+        },
         textGeneration: makeRecordingTextGeneration(
           calls,
           JSON.stringify({ title: "Generated title" }),
+          { audioCalls },
         ),
       };
     });
@@ -233,6 +253,25 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
       return;
     }
     expect(generated).toEqual(Exit.succeed({ title: "Generated title" }));
+    if (primaryState === "ready" || primaryState === "exhausted") {
+      const attachment = {
+        type: "file" as const,
+        id: ChatAttachmentId.make("recording"),
+        name: "Voice.wav",
+        mimeType: "audio/wav",
+        sizeBytes: 32044,
+      };
+      yield* service.generateThreadTitle({
+        cwd: "/tmp",
+        message: "hello",
+        linkedContext: "",
+        projectId,
+        modelSelection: threadDefault,
+        audio: { attachment, modelSelection: audioSelection },
+      });
+      expect(calls.pop()).toEqual(primaryState === "ready" ? audioSelection : threadDefault);
+      expect(audioCalls).toEqual(primaryState === "ready" ? [audioSelection] : []);
+    }
     expect(calls).toEqual([
       primaryState === "ready" || primaryState === "pending"
         ? selection

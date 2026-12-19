@@ -732,6 +732,7 @@ export const layerExecutor: Layer.Layer<
                 threadId: effect.threadId,
                 requestId: effect.commandId,
                 kind: effect.request.kind,
+                replay: effect.attemptCount > 1,
               })
               .pipe(
                 Effect.mapError(

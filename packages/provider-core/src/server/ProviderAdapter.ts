@@ -1096,6 +1096,7 @@ export class ProviderAdapter extends Context.Service<
     readonly preload?: Effect.Effect<void>;
     /** Captured before opening each shared runtime. */
     readonly viewedIdlePolicy?: () => ViewedIdlePolicy;
+    readonly supportsAudioTitles?: (model: string) => Effect.Effect<boolean>;
     readonly getCapabilities: () => Effect.Effect<
       OrchestrationV2ProviderCapabilities,
       ProviderAdapterError

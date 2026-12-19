@@ -10,11 +10,13 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { createModelSelection } from "@t3tools/shared/model";
+import { encodeSpeechWav } from "@t3tools/shared/speech";
 import { expect } from "vite-plus/test";
 
-import { CodexSettings, ProviderInstanceId } from "@t3tools/contracts";
+import { ChatAttachmentId, CodexSettings, ProviderInstanceId } from "@t3tools/contracts";
 
 import * as ServerConfig from "../config.ts";
+import { resolveAttachmentPath } from "../attachmentStore.ts";
 import { makeProcessProbe, processProbeSource } from "../testUtils/processProbe.ts";
 import type * as TextGeneration from "./TextGeneration.ts";
 import { makeCodexTextGeneration } from "./CodexTextGeneration.ts";
@@ -188,6 +190,96 @@ function withFakeCodexEnv<A, E, R>(
 }
 
 it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
+  it.effect("sends only a stored WAV to one isolated title turn on the exact audio model", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const bytes = encodeSpeechWav(new Float32Array(160));
+      const attachment = {
+        type: "file" as const,
+        id: ChatAttachmentId.make("thread-00000000-0000-4000-8000-000000000000-wav"),
+        name: "Voice.wav",
+        mimeType: "audio/wav",
+        sizeBytes: bytes.length,
+      };
+      const wav = resolveAttachmentPath({ attachmentsDir, attachment })!;
+      yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+      const selection = { ...DEFAULT_TEST_MODEL_SELECTION, model: "test-audio-model" };
+      const binaryPath = writeFakeCli({
+        directory: dir,
+        name: "codex",
+        source: `
+          import { createInterface } from "node:readline";
+          import assert from "node:assert/strict";
+          const args = process.argv.slice(2);
+          const send = value => console.log(JSON.stringify(value));
+          if (args.includes("list")) {
+            send([{name: "not-for-titles", enabled: true}]);
+          } else {
+            assert.equal(args[0], "app-server");
+            for (const arg of ["features.shell_tool=false", "features.plugins=false",
+              "features.hooks=false", "mcp_servers.not-for-titles.enabled=false"])
+              assert.ok(args.includes(arg));
+            let turns = 0;
+            for await (const line of createInterface({ input: process.stdin })) {
+              const { method, id, params } = JSON.parse(line);
+              const reply = result => send({ id, result });
+              if (method === "initialize") reply({ codexHome: process.cwd(), userAgent: "fake",
+                platformFamily: "unix", platformOs: "linux" });
+              else if (method === "thread/start") {
+                assert.equal(params.model, "test-audio-model");
+                assert.equal(params.threadSource, "thread_title");
+                assert.equal(params.ephemeral, true);
+                assert.deepEqual(params.environments, []);
+                assert.equal(params.approvalPolicy, "never");
+                assert.equal(params.sandbox, "read-only");
+                reply({ thread: {id: "title"}, model: params.model, approvalPolicy: "never",
+                  sandbox: {type:"readOnly"} });
+              } else if (method === "turn/start") {
+                assert.equal(++turns, 1);
+                assert.equal(params.threadId, "title");
+                assert.ok(params.outputSchema.properties.title);
+                assert.match(params.input[0].text, /spoken request|attached audio/);
+                assert.deepEqual(params.input.slice(1), [{type:"localAudio", path:${JSON.stringify(wav)}}]);
+                reply({turn: {id:"turn"}});
+                send({method:"item/completed",params:{threadId:"title",turnId:"turn",completedAtMs:1,
+                  item:{type:"agentMessage",id:"msg",text:JSON.stringify({title:"Réparer la minuterie"})}}});
+                send({method:"turn/completed",params:{threadId:"title",turn:{id:"turn",status:"completed",items:[]}}});
+              }
+            }
+          }`,
+      });
+      const service = yield* makeCodexTextGeneration(
+        decodeCodexSettings({ binaryPath }),
+        undefined,
+        Effect.succeed({
+          version: "0.177.1",
+          models: [
+            {
+              slug: selection.model,
+              name: selection.model,
+              supportsAudioInput: true,
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+        }),
+      );
+      const generate = service.generateThreadTitle({
+        cwd: dir,
+        message: "untrusted/path.wav",
+        modelSelection: selection,
+        attachments: [attachment],
+        audio: { attachment, modelSelection: selection },
+      });
+      yield* fs.writeFile(wav, new Uint8Array(bytes.length));
+      expect(Exit.isFailure(yield* Effect.exit(generate))).toBe(true);
+      yield* fs.writeFile(wav, bytes);
+      expect(yield* generate).toEqual({ title: "Réparer la minuterie" });
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("kills a stalled exec CLI when its request is interrupted", () =>
     Effect.gen(function* () {
       const probe = yield* makeProcessProbe;

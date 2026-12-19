@@ -566,7 +566,20 @@ export const CodexDriver: ProviderDriver<
       invalidateCaches: codexHelper.invalidateAll,
       // On Windows the idle helper locks the executable the updater must replace.
       beforeUpdate: codexHelper.invalidateAll,
-      orchestrationAdapter,
+      orchestrationAdapter: {
+        ...orchestrationAdapter,
+        supportsAudioTitles: (model: string) =>
+          snapshot.getSnapshot.pipe(
+            Effect.map(({ models }) =>
+              models.some(
+                (candidate) =>
+                  candidate.slug === model &&
+                  candidate.supportsAudioInput &&
+                  candidate.supportsTextGeneration !== false,
+              ),
+            ),
+          ),
+      },
       textGeneration,
       investigatesCheckout: true,
     } satisfies ProviderInstance;

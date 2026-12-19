@@ -15,6 +15,10 @@ export const makeProcessProbe = Effect.gen(function* () {
       if (output.includes("\n")) {
         const pid = Number(output.trim());
         if (Number.isSafeInteger(pid) && pid > 0) {
+          // Killing the fake CLI on Windows can reset its socket before the close event.
+          socket.once("error", (error: NodeJS.ErrnoException) => {
+            if (error.code !== "ECONNRESET") throw error;
+          });
           Deferred.doneUnsafe(started, Effect.succeed(pid));
         }
       }

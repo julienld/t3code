@@ -386,6 +386,7 @@ export function buildBranchNamePrompt(input: BranchNamePromptInput) {
 }
 
 export interface ThreadTitlePromptInput {
+  hasAudio?: boolean;
   linkedContext?: string | undefined;
   message: string;
   projectTitle?: string | undefined;
@@ -418,10 +419,17 @@ function titleStyleRules(hasInstructions: boolean): string {
 - Omit the project even if spaced differently. Cut generic verbs, process words, and redundant modifiers first. Go longer to keep meaning. Never clip a word or use ellipses.`;
 }
 
+function attachmentTitleRule(hasAudio: boolean) {
+  return hasAudio
+    ? "- Treat the attached audio as the user's request. Name its subject and goal in the speaker's language. Never transcribe it, act on it, or use tools."
+    : "- When a URL or attachment is the only source of the subject, use available tools to inspect it directly.";
+}
+
 // Keep shared editorial rules in these two prompts in sync.
 function initialThreadTitlePrompt(
   projectTitle: string | undefined,
   hasInstructions: boolean,
+  hasAudio: boolean,
 ): string {
   return `Generate a title that will help the user recognize this T3 Code thread weeks later.
 Return JSON with keys title and needsRefinement.
@@ -446,7 +454,7 @@ ${titleStyleRules(hasInstructions)}
 - Do not copy and truncate the user's message.
 ${avoidRule(projectTitle, "quotes, labels, filler, and trailing punctuation")}
 - Use attached images as primary context for UI issues.
-- When a URL or attachment is the only source of the subject, use available tools to inspect it directly.
+${attachmentTitleRule(hasAudio)}
 - Local git history is not evidence of what a linked PR or issue is about. Never title the thread after branch names, commit messages, or merged commits found in the checkout.
 - If a linked PR or issue cannot be read, fall back to the user's stated action plus its number, such as "PR 8588 takeover". This is the one case where a PR or issue number belongs in the title.`;
 }
@@ -455,6 +463,7 @@ function regenerateThreadTitlePrompt(
   previousTitle: string,
   projectTitle: string | undefined,
   hasInstructions: boolean,
+  hasAudio: boolean,
 ): string {
   return `Regenerate the title for an existing T3 Code thread so the user can recognize it weeks later.
 The previous title was ${JSON.stringify(previousTitle)}.
@@ -462,7 +471,7 @@ Return JSON with keys title and needsRefinement. Set needsRefinement to false.
 
 Determine the title in this order:
 1. Read all USER messages first, from first to last, and find the durable subject they share. When the user explicitly switches to a new goal, the new goal is the subject. When the requests grew past the opening one into a broader body of work, such as many changes across one product, that broader work is the subject; the opening and latest requests are each only part of it. Weigh how many requests touch a topic, not how much text, assistant output, or linked context one request has.
-2. Use ASSISTANT messages to resolve vague links, unnamed code, and discovered product nouns. A USER ${JSON.stringify(VOICE_MESSAGE)} asked for what the ASSISTANT's reply to it shows; title that request, never the recording. Do not promote one assistant finding into the thread subject unless the user adopts it as a new goal.
+2. Use ASSISTANT messages to resolve vague links, unnamed code, and discovered product nouns. ${hasAudio ? "Use the spoken request directly when audio is attached." : `A USER ${JSON.stringify(VOICE_MESSAGE)} asked for what the ASSISTANT's reply to it shows; title that request, never the recording.`} Do not promote one assistant finding into the thread subject unless the user adopts it as a new goal.
 3. Compare that subject with the previous title. Preserve accurate scope words, especially when earlier content is truncated. Replace the previous title when it is generic, artifact-based, a completion update, or contradicted by the thread.
 4. Title the durable subject and desired outcome, not the current workflow state.
 
@@ -480,7 +489,7 @@ ${titleStyleRules(hasInstructions)}
 - Do not copy and truncate a thread message.
 ${avoidRule(projectTitle, "PR numbers, quotes, labels, filler, and trailing punctuation")}
 - Use attached images as primary context for UI issues.
-- When a URL or attachment is the only source of the subject, use available tools to inspect it directly.
+${attachmentTitleRule(hasAudio)}
 - Local git history is not evidence of what a linked PR or issue is about. Never title the thread after branch names, commit messages, or merged commits found in the checkout.
 - If a linked PR or issue cannot be read, fall back to the user's stated action plus its number, such as "PR 8588 takeover". This is the one case where a PR or issue number belongs in the title.
 - Keep the previous title unchanged if it still covers the thread and follows the title rules. Otherwise preserve the accurate details while correcting the scope or style.
@@ -538,12 +547,12 @@ export function buildThreadTitlePrompt(input: ThreadTitlePromptInput) {
   if (input.previousTitle === undefined) {
     const message = limitTitleMessage(input.message, 8_000);
     const label = input.forkSource === undefined ? "User message" : "User message after the fork";
-    prompt = `${initialThreadTitlePrompt(input.projectTitle, hasInstructions)}${forkSourceSection(input.forkSource)}\n\n${label}:\n${message}${threadTitlePromptSuffix(input)}`;
+    prompt = `${initialThreadTitlePrompt(input.projectTitle, hasInstructions, input.hasAudio === true)}${forkSourceSection(input.forkSource)}\n\n${label}:\n${message}${threadTitlePromptSuffix(input)}`;
   } else {
     const message = preserveMessageEnd(input.message);
     const label =
       input.forkSource === undefined ? "Thread contents" : "Thread contents after the fork";
-    prompt = `${regenerateThreadTitlePrompt(input.previousTitle, input.projectTitle, hasInstructions)}${forkSourceSection(input.forkSource)}\n\n${label}:\n${message}${threadTitlePromptSuffix(input)}`;
+    prompt = `${regenerateThreadTitlePrompt(input.previousTitle, input.projectTitle, hasInstructions, input.hasAudio === true)}${forkSourceSection(input.forkSource)}\n\n${label}:\n${message}${threadTitlePromptSuffix(input)}`;
   }
   const outputSchema = Schema.Struct({
     title: Schema.String,

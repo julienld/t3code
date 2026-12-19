@@ -14,6 +14,21 @@ const descriptor = {
 } as const;
 
 describe("ExecutionEnvironmentDescriptor", () => {
+  it("distinguishes audio titles from title regeneration on older servers", () => {
+    const capabilities = { ...descriptor.capabilities, threadTitleRegeneration: true };
+    expect(
+      decodeDescriptor({ ...descriptor, capabilities }).capabilities.threadTitleAudio,
+    ).toBeUndefined();
+    for (const threadTitleAudio of [false, true]) {
+      expect(
+        decodeDescriptor({
+          ...descriptor,
+          capabilities: { ...capabilities, threadTitleAudio },
+        }).capabilities.threadTitleAudio,
+      ).toBe(threadTitleAudio);
+    }
+  });
+
   it("decodes old, recognized and future manual installation descriptors", () => {
     expect(decodeDescriptor(descriptor).capabilities.serverInstallation).toBeUndefined();
     for (const installation of [

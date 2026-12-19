@@ -217,8 +217,51 @@ export const make = Effect.gen(function* () {
           service.generateTranscriptionPostProcessing({ ...input, modelSelection }),
       );
     }),
-    generateThreadTitle: Effect.fn("TextGeneration.generateThreadTitle")(function (input) {
-      return generate(
+    generateThreadTitle: Effect.fn("TextGeneration.generateThreadTitle")(function* ({
+      audio,
+      ...input
+    }) {
+      // Audio is scoped to the original instance. Never pass it through generator or quota fallback.
+      if (audio) {
+        const { instanceId, model } = audio.modelSelection;
+        const instance = yield* registry.getInstance(instanceId);
+        if (
+          instance?.enabled &&
+          (yield* (
+            instance.orchestrationAdapter.supportsAudioTitles?.(model) ?? Effect.succeed(false)
+          ))
+        ) {
+          const provider = yield* instance.snapshot.getSnapshot;
+          const settings = yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null));
+          if (
+            settings &&
+            resolveProjectProviderInstanceEnabled(settings, input.projectId ?? null, instanceId) &&
+            provider.enabled &&
+            provider.installed &&
+            provider.status !== "error" &&
+            provider.auth.status !== "unauthenticated" &&
+            isProviderAvailable(provider) &&
+            isProviderTextGenerationCapable(provider) &&
+            !exhaustedUsageWindow(provider, DateTime.toEpochMillis(yield* DateTime.now), model) &&
+            provider.models.some(
+              (candidate) =>
+                candidate.slug === model &&
+                candidate.supportsAudioInput &&
+                candidate.supportsTextGeneration !== false,
+            )
+          ) {
+            return yield* installationGate.execute(
+              instanceId,
+              instance.textGeneration.generateThreadTitle({
+                ...input,
+                audio,
+                modelSelection: { instanceId, model },
+              }),
+            );
+          }
+        }
+      }
+      return yield* generate(
         "generateThreadTitle",
         input.modelSelection,
         input.projectId,

@@ -4,6 +4,8 @@ T3 Code uses an LLM for lightweight background text tasks: thread titles, branch
 
 By default, a coding agent handles these tasks by starting a session per request. Adding a dedicated **text generator** API is usually much faster and cheaper.
 
+When a Codex thread starts with a WAV recording and its model accepts audio, T3 sends the recording to that same model and account in a separate title request. This works without a transcript, even when you have a different text generator configured. Regenerating the title can send the recording again. T3 never sends the audio to a fallback title provider.
+
 ## Add a text generator
 
 Open **Settings → Providers → Text generators → Add generator** (stored per environment; API keys support [Secrets](./secrets.md)):

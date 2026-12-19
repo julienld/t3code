@@ -16,7 +16,9 @@ import {
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 
-import { resolveAttachmentPath } from "../attachmentStore.ts";
+import { attachmentFileExtension, resolveAttachmentPath } from "../attachmentStore.ts";
+import { isCodexAudio } from "../provider/CodexAudio.ts";
+import * as CodexAudioTitle from "./CodexAudioTitle.ts";
 import * as ServerConfig from "../config.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
@@ -267,6 +269,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     outputSchema: outputSchemaJson,
     modelSelection,
     attachments,
+    audioAttachment,
     investigate,
   }: TextGenerationOperations.Request<S>): Effect.fn.Return<
     S["Type"],
@@ -274,14 +277,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     S["DecodingServices"]
   > {
     const imagePaths = yield* materializeImageAttachments(attachments);
-    const schemaJson = yield* encodeJsonForOperation(
-      operation,
-      toJsonSchemaObject(outputSchemaJson),
-    );
-    const schemaPath = yield* writeTempFile(operation, "codex-schema", schemaJson);
-    const outputPath = yield* writeTempFile(operation, "codex-output", "").pipe(
-      Effect.onError(() => removeTempFileDir(schemaPath)),
-    );
+    const outputSchema = toJsonSchemaObject(outputSchemaJson);
 
     const runCodexCommand = Effect.fn("runCodexJson.runCodexCommand")(function* () {
       const resolved = resolveRuntime
@@ -342,7 +338,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         launchArgs: codexMcpListLaunchArgs(launchArgs),
       });
       const mcpServersOff = codexMcpServersOff(enabledMcpServers);
-      const execLaunchArgs = codexExecLaunchArgs(launchArgs);
+      const execLaunchArgs = codexExecLaunchArgs(launchArgs, audioAttachment !== undefined);
       // A user's daybreak=true fails models without Daybreak. Strict config rejects the key
       // before Codex 0.161. Probe the executable because discovery may predate a CLI replacement.
       // Unknown versions leave the key unset.
@@ -357,18 +353,119 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           compareSemverVersions(strictConfigVersion, "0.161.0") >= 0);
       // A launch-arg mcp_servers={...} table replaces ours and can re-enable dotted names.
       const launchArgsSetMcpTable = execLaunchArgs.some((arg) => /\bmcp_servers\s*=/.test(arg));
+      const isolatedArgs = [
+        // Before launch args: a later table would replace servers their -c flags define.
+        ...(mcpServersOff ? ["--config", mcpServersOff] : []),
+        ...execLaunchArgs,
+        // A user's MCP server could act on the text-generation prompt.
+        ...CODEX_NO_PLUGIN_ARGS,
+        ...(mcpServersOff && launchArgsSetMcpTable ? ["--config", mcpServersOff] : []),
+        // After launch args, so a launch arg's enabled=true cannot turn a server back on.
+        ...codexMcpServerOffFlags(enabledMcpServers),
+        "--config",
+        `model_reasoning_effort="${reasoningEffort}"`,
+        // Current Codex gives hooks precedence over the historical codex_hooks alias.
+        "--config",
+        "features.codex_hooks=false",
+        "--config",
+        "features.hooks=false",
+        ...(disableDaybreak ? ["--config", "daybreak=false"] : []),
+        ...(serviceTier ? ["--config", `service_tier="${serviceTier}"`] : []),
+      ];
+      if (audioAttachment) {
+        const failed = new TextGenerationError({
+          operation,
+          detail: "Codex could not generate an audio title.",
+        });
+        if (
+          operation !== "generateThreadTitle" ||
+          resolved ||
+          model !== requestedModel ||
+          !models.some((candidate) => candidate.slug === model && candidate.supportsAudioInput) ||
+          audioAttachment.type !== "file" ||
+          attachmentFileExtension(audioAttachment.name) !== ".wav"
+        )
+          return yield* failed;
+        const wav = resolveAttachmentPath({
+          attachmentsDir: serverConfig.attachmentsDir,
+          attachment: audioAttachment,
+        });
+        if (!wav || !path.isAbsolute(wav)) return yield* failed;
+        const valid = yield* Effect.gen(function* () {
+          const root = yield* fileSystem.realPath(serverConfig.attachmentsDir);
+          const canonical = yield* fileSystem.realPath(wav);
+          if (canonical !== path.join(root, path.basename(wav))) return false;
+          const file = yield* fileSystem.open(wav);
+          const stat = yield* file.stat;
+          const size = Number(stat.size);
+          return (
+            stat.type === "File" &&
+            size === audioAttachment.sizeBytes &&
+            size <= 50 * 1024 * 1024 &&
+            (yield* isCodexAudio(file, ".wav", size))
+          );
+        }).pipe(
+          Effect.scoped,
+          Effect.orElseSucceed(() => false),
+        );
+        if (!valid) return yield* failed;
+        const spawn = yield* resolveSpawnCommand(
+          binary,
+          [
+            "app-server",
+            ...isolatedArgs,
+            "--config",
+            "features.shell_tool=false",
+            "--config",
+            "features.multi_agent=false",
+            "--config",
+            "features.multi_agent_v2=false",
+            "--config",
+            "features.image_generation=false",
+            "--config",
+            'web_search="disabled"',
+            "--config",
+            "project_doc_max_bytes=0",
+          ],
+          { env: effectiveEnvironment },
+        );
+        return yield* commandSpawner
+          .spawn(
+            ChildProcess.make(spawn.command, spawn.args, {
+              env,
+              cwd,
+              shell: spawn.shell,
+              forceKillAfter: "1 second",
+            }),
+          )
+          .pipe(
+            Effect.flatMap((child) =>
+              CodexAudioTitle.generate({
+                child,
+                model,
+                wav,
+                prompt,
+                images: imagePaths,
+                outputSchema,
+              }),
+            ),
+            Effect.mapError(() => failed),
+          );
+      }
+      const schemaJson = yield* encodeJsonForOperation(operation, outputSchema);
+      const schemaPath = yield* Effect.acquireRelease(
+        writeTempFile(operation, "codex-schema", schemaJson),
+        removeTempFileDir,
+      );
+      const outputPath = yield* Effect.acquireRelease(
+        writeTempFile(operation, "codex-output", ""),
+        removeTempFileDir,
+      );
       const spawnCommand = yield* resolveSpawnCommand(
         binary,
         [
           "exec",
-          // Before launch args: a later table would replace servers their -c flags define.
-          ...(mcpServersOff ? ["--config", mcpServersOff] : []),
-          ...execLaunchArgs,
-          // A user's MCP server could act on the text-generation prompt.
-          ...CODEX_NO_PLUGIN_ARGS,
-          ...(mcpServersOff && launchArgsSetMcpTable ? ["--config", mcpServersOff] : []),
-          // After launch args, so a launch arg's enabled=true cannot turn a server back on.
-          ...codexMcpServerOffFlags(enabledMcpServers),
+          ...isolatedArgs,
           "--ephemeral",
           ...codexThreadSourceArgs(snapshot, operation),
           "--skip-git-repo-check",
@@ -376,15 +473,6 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           "read-only",
           "--model",
           model,
-          "--config",
-          `model_reasoning_effort="${reasoningEffort}"`,
-          // Current Codex gives hooks precedence over the historical codex_hooks alias.
-          "--config",
-          "features.codex_hooks=false",
-          "--config",
-          "features.hooks=false",
-          ...(disableDaybreak ? ["--config", "daybreak=false"] : []),
-          ...(serviceTier ? ["--config", `service_tier="${serviceTier}"`] : []),
           "--output-schema",
           schemaPath,
           "--output-last-message",
@@ -437,29 +525,6 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
               : `Codex CLI command failed with code ${exitCode}.`,
         });
       }
-    });
-
-    const cleanup = Effect.all([removeTempFileDir(schemaPath), removeTempFileDir(outputPath)], {
-      concurrency: "unbounded",
-    }).pipe(Effect.asVoid);
-
-    return yield* Effect.gen(function* () {
-      yield* runCodexCommand().pipe(
-        Effect.scoped,
-        Effect.timeoutOption(investigate?.timeoutMs ?? CODEX_TIMEOUT_MS),
-        Effect.flatMap(
-          Option.match({
-            onNone: () =>
-              Effect.fail(
-                new TextGenerationError({ operation, detail: "Codex CLI request timed out." }),
-              ),
-            onSome: () => Effect.void,
-          }),
-        ),
-      );
-
-      const decodeOutput = Schema.decodeEffect(Schema.fromJsonString(outputSchemaJson));
-
       return yield* fileSystem.readFileString(outputPath).pipe(
         Effect.mapError(
           (cause) =>
@@ -469,19 +534,36 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
               cause,
             }),
         ),
-        Effect.flatMap(decodeOutput),
-        Effect.catchTags({
-          SchemaError: (cause) =>
-            Effect.fail(
-              new TextGenerationError({
-                operation,
-                detail: "Codex returned invalid structured output.",
-                cause,
-              }),
-            ),
-        }),
       );
-    }).pipe(Effect.ensuring(cleanup));
+    });
+
+    const output = yield* runCodexCommand().pipe(
+      Effect.scoped,
+      Effect.timeoutOption(investigate?.timeoutMs ?? CODEX_TIMEOUT_MS),
+      Effect.flatMap(
+        Option.match({
+          onNone: () =>
+            Effect.fail(
+              new TextGenerationError({ operation, detail: "Codex CLI request timed out." }),
+            ),
+          onSome: Effect.succeed,
+        }),
+      ),
+    );
+
+    const decodeOutput = Schema.decodeEffect(Schema.fromJsonString(outputSchemaJson));
+    return yield* decodeOutput(output).pipe(
+      Effect.catchTags({
+        SchemaError: (cause) =>
+          Effect.fail(
+            new TextGenerationError({
+              operation,
+              detail: "Codex returned invalid structured output.",
+              ...(audioAttachment ? {} : { cause }),
+            }),
+          ),
+      }),
+    );
   });
 
   return TextGenerationOperations.fromRunner("CodexTextGeneration", runCodexJson, {
