@@ -147,6 +147,11 @@ jobs:
         run: |
           node ../../node_modules/vite-plus/bin/vp test run --config vite.config.ts src/provider/CodexDeveloperInstructions.test.ts src/provider/NamedBrowserRouting.test.ts src/mcp/McpToolAccess.test.ts
 
+      - name: Test voice titles and provider isolation
+        working-directory: apps/server
+        run: |
+          node ../../node_modules/vite-plus/bin/vp test run --config vite.config.ts --maxWorkers=1 src/textGeneration/CodexTextGeneration.test.ts src/textGeneration/TextGeneration.test.ts src/orchestration-v2/ThreadTitleRegenerationService.test.ts src/environment/ServerEnvironment.test.ts
+
       - name: Test Windows worktree recovery
         working-directory: apps/server
         run: |
