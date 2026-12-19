@@ -11,7 +11,10 @@ it.each([false, true])(
       .filter(([key]) => key.startsWith("t3_code_orchestration_"))
       .map(([, entry]) => entry.value)
       .join("\n");
-    NodeAssert.match(instructions, /the browser the user explicitly names if permitted by this session/);
+    NodeAssert.match(
+      instructions,
+      /the browser the user explicitly names if permitted by this session/,
+    );
     NodeAssert.match(instructions, /report if that browser is unavailable or denied/);
     NodeAssert.equal(Boolean(context.t3_code_tools), browser);
   },
