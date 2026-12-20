@@ -7,6 +7,7 @@ import type {
   ScopedThreadRef,
 } from "@t3tools/contracts";
 import { mediaFileReference } from "@t3tools/client-runtime/media-reference";
+import { isAbsolutePath, isNetworkPath } from "@t3tools/shared/path";
 import {
   type AtomCommandResult,
   mapAtomCommandResult,
@@ -16,6 +17,7 @@ import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
 
 import { resolveAssetUrl } from "~/assets/assetUrls";
+import { isLoopbackHostname } from "~/environments/primary/target";
 import { isPreviewAvailableFor, previewRuntimeFor } from "~/browser/previewRuntime";
 import {
   applyPreviewServerSnapshot,
@@ -114,7 +116,7 @@ export async function openUrlInPreview<E>(input: {
   });
 }
 
-export async function openFileInPreview<AssetError, PreviewError>(input: {
+interface BrowserFileInput<AssetError> {
   readonly threadRef: ScopedThreadRef;
   readonly filePath: string;
   readonly workspaceRoot: string | undefined;
@@ -123,25 +125,11 @@ export async function openFileInPreview<AssetError, PreviewError>(input: {
     readonly environmentId: EnvironmentId;
     readonly input: { readonly resource: AssetResource };
   }) => Promise<AtomCommandResult<AssetCreateUrlResult, AssetError>>;
-  readonly openPreview: OpenPreviewMutation<PreviewError>;
-}): Promise<
-  AtomCommandResult<
-    void,
-    AssetError | PreviewError | BrowserPreviewUnavailableError | BrowserSettingsReadError
-  >
-> {
-  if (!isPreviewAvailableFor(input.threadRef.environmentId)) {
-    return AsyncResult.failure(
-      Cause.fail(
-        new BrowserPreviewUnavailableError({
-          message: (await getMessages())(
-            msg("The integrated browser is unavailable in this runtime."),
-          ),
-        }),
-      ),
-    );
-  }
-  const hostRef = rightPanelHostRef(input.threadRef);
+}
+
+async function browserFileUrl<AssetError>(
+  input: BrowserFileInput<AssetError>,
+): Promise<AtomCommandResult<string, AssetError>> {
   const insideWorkspace =
     mediaFileReference(input.filePath, input.workspaceRoot).relativePath !== undefined;
   const assetResult = await input.createAssetUrl({
@@ -163,9 +151,65 @@ export async function openFileInPreview<AssetError, PreviewError>(input: {
       Cause.die(new Error("The environment returned an invalid asset URL.")),
     );
   }
+  return AsyncResult.success(assetUrl);
+}
+
+// Keep the signed URL on the local server. The OS file association may not be the web browser.
+export async function openLocalHtmlInSystemBrowser<AssetError>(
+  input: BrowserFileInput<AssetError> & {
+    readonly openExternal: (url: string) => Promise<boolean>;
+  },
+): Promise<boolean> {
+  const base = URL.parse(input.httpBaseUrl);
+  if (
+    !base ||
+    (base.protocol !== "http:" && base.protocol !== "https:") ||
+    !isLoopbackHostname(base.hostname) ||
+    !isAbsolutePath(input.filePath) ||
+    isNetworkPath(input.filePath) ||
+    !/\.html?$/i.test(input.filePath)
+  )
+    return false;
+  const result = await browserFileUrl(input);
+  if (result._tag === "Failure") return false;
+  const url = new URL(result.value);
+  if (
+    url.origin !== base.origin ||
+    url.username ||
+    url.password ||
+    !url.pathname.startsWith("/api/assets/")
+  )
+    return false;
+  return input.openExternal(url.href);
+}
+
+export async function openFileInPreview<AssetError, PreviewError>(
+  input: BrowserFileInput<AssetError> & {
+    readonly openPreview: OpenPreviewMutation<PreviewError>;
+  },
+): Promise<
+  AtomCommandResult<
+    void,
+    AssetError | PreviewError | BrowserPreviewUnavailableError | BrowserSettingsReadError
+  >
+> {
+  if (!isPreviewAvailableFor(input.threadRef.environmentId)) {
+    return AsyncResult.failure(
+      Cause.fail(
+        new BrowserPreviewUnavailableError({
+          message: (await getMessages())(
+            msg("The integrated browser is unavailable in this runtime."),
+          ),
+        }),
+      ),
+    );
+  }
+  const hostRef = rightPanelHostRef(input.threadRef);
+  const assetUrl = await browserFileUrl(input);
+  if (assetUrl._tag === "Failure") return AsyncResult.failure(assetUrl.cause);
   return openUrlInPreview({
     threadRef: hostRef,
-    url: assetUrl,
+    url: assetUrl.value,
     openPreview: input.openPreview,
   });
 }

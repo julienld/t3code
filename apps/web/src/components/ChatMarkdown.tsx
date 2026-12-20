@@ -211,11 +211,15 @@ import { isPreviewSupportedInRuntime } from "../previewStateStore";
 import {
   isBrowserPreviewFile,
   openFileInPreview,
+  openLocalHtmlInSystemBrowser,
   openUrlInPreview,
   BrowserPreviewUnavailableError,
   isBrowserSettingsReadError,
 } from "../browser/openFileInPreview";
-import { resolveLinkTarget } from "../browser/browserLinkTarget";
+import {
+  resolveBrowserLinkTargetPreference,
+  resolveLinkTarget,
+} from "../browser/browserLinkTarget";
 import { PullRequestLinkPreview } from "./pullRequest/PullRequestLinkPreview";
 import { IssueLinkPreview, IssueLinkPreviewFallback } from "./issue/IssueLinkPreview";
 import { MarkdownCodeBlock, SuspenseShikiCodeBlock } from "./chat/MarkdownCodeBlock";
@@ -1188,7 +1192,7 @@ function useChatMarkdownState(
     // The panel reads relative paths from its host thread's folder. A pull request body's `cwd` is
     // the checkout of its repository, and a side chat's can be its own folder.
     const panelRoot = threadPanelRoot(rightPanelHostRef(threadRef));
-    const openAt = (path: string) =>
+    const openPanel = (path: string) =>
       useRightPanelStore
         .getState()
         .openFile(
@@ -1198,6 +1202,42 @@ function useChatMarkdownState(
             : path,
           fileLinkMeta.line,
         );
+    const openAt = (path: string) => {
+      const desktop = window.desktopBridge;
+      if (
+        !desktop ||
+        linkTargetPreference !== "system" ||
+        !/\.html?$/i.test(path) ||
+        fileLinkMeta.line !== undefined ||
+        !readEnvironmentScope(threadRef.environmentId, AuthFilesystemReadScope)
+      )
+        return openPanel(path);
+      const connection = readPreparedConnection(threadRef.environmentId);
+      if (
+        !connection ||
+        (connection.target._tag !== "PrimaryConnectionTarget" &&
+          connection.target._tag !== "BearerConnectionTarget")
+      )
+        return openPanel(path);
+      const panel = rightPanelHostRef(threadRef);
+      const revision = useRightPanelStore.getState().markUserAction(panel);
+      const current = () => useRightPanelStore.getState().getUserActionRevision(panel) === revision;
+      void (async () => {
+        if ((await resolveBrowserLinkTargetPreference()) !== "system") return false;
+        return openLocalHtmlInSystemBrowser({
+          threadRef,
+          filePath: cwd ? resolveWorkspaceFilePath(path, cwd) : path,
+          workspaceRoot: cwd,
+          httpBaseUrl: connection.httpBaseUrl,
+          createAssetUrl,
+          openExternal: async (url) => current() && desktop.openExternal(url),
+        });
+      })()
+        .catch(() => false)
+        .then((opened) => {
+          if (!opened && current()) openPanel(path);
+        });
+    };
     if (
       fileLinkMeta.workspaceLookupPath === null ||
       !cwd ||

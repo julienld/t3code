@@ -11,6 +11,7 @@ import * as browserDefaults from "~/browser/browserDefaults";
 import {
   BrowserSettingsReadError,
   openFileInPreview,
+  openLocalHtmlInSystemBrowser,
   openUrlInPreview,
 } from "~/browser/openFileInPreview";
 import * as previewRuntime from "~/browser/previewRuntime";
@@ -155,6 +156,40 @@ describe("openPreviewSession", () => {
 });
 
 describe("openUrlInPreview from a link", () => {
+  it("only hands signed local HTML assets to the system browser", async () => {
+    const createAssetUrl = vi.fn(async () =>
+      AsyncResult.success({ relativeUrl: "/api/assets/signed/report%20A.HTM", expiresAt: 1 }),
+    );
+    const openExternal = vi.fn(async () => true);
+    const input = {
+      threadRef,
+      filePath: "C:/repo/report A.HTM",
+      workspaceRoot: "C:/repo",
+      httpBaseUrl: "http://127.0.0.1:3000",
+      createAssetUrl,
+      openExternal,
+    };
+    for (const change of [
+      { httpBaseUrl: "https://example.org" },
+      { filePath: "//server/share/report.html" },
+      { filePath: "C:/repo/report.pdf" },
+    ]) {
+      expect(await openLocalHtmlInSystemBrowser({ ...input, ...change })).toBe(false);
+    }
+    expect(createAssetUrl).not.toHaveBeenCalled();
+    createAssetUrl.mockResolvedValueOnce(
+      AsyncResult.success({
+        relativeUrl: "//example.org/api/assets/other/file.html",
+        expiresAt: 1,
+      }),
+    );
+    expect(await openLocalHtmlInSystemBrowser(input)).toBe(false);
+    expect(await openLocalHtmlInSystemBrowser(input)).toBe(true);
+    expect(openExternal).toHaveBeenCalledExactlyOnceWith(
+      "http://127.0.0.1:3000/api/assets/signed/report%20A.HTM",
+    );
+  });
+
   it.each(["link"] as const)(
     "opens a side chat's %s in the parent's browser panel after the pane unmounts",
     async (entryPoint) => {
