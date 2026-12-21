@@ -232,6 +232,26 @@ export const make = Effect.gen(function* () {
           ))
         ) {
           const provider = yield* instance.snapshot.getSnapshot;
+          const exhausted = exhaustedUsageWindow(
+            provider,
+            DateTime.toEpochMillis(yield* DateTime.now),
+            model,
+          );
+          // A different, explicitly selected text model can still use the text.
+          // An implicit quota fallback would only see the recording instructions.
+          if (
+            exhausted &&
+            input.modelSelection.instanceId === instanceId &&
+            input.modelSelection.model === model
+          ) {
+            // The title service treats this result as unchanged and keeps the seed.
+            if (input.previousTitle === undefined) return { title: "New thread" };
+            return yield* new TextGenerationError({
+              operation: "generateThreadTitle",
+              detail:
+                "The audio model reached its usage limit. Rename the thread or try again later.",
+            });
+          }
           const settings = yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null));
           if (
             settings &&
@@ -242,7 +262,7 @@ export const make = Effect.gen(function* () {
             provider.auth.status !== "unauthenticated" &&
             isProviderAvailable(provider) &&
             isProviderTextGenerationCapable(provider) &&
-            !exhaustedUsageWindow(provider, DateTime.toEpochMillis(yield* DateTime.now), model) &&
+            !exhausted &&
             provider.models.some(
               (candidate) =>
                 candidate.slug === model &&

@@ -271,6 +271,24 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
       });
       expect(calls.pop()).toEqual(primaryState === "ready" ? audioSelection : threadDefault);
       expect(audioCalls).toEqual(primaryState === "ready" ? [audioSelection] : []);
+      if (primaryState === "exhausted") {
+        const voice = {
+          cwd: "/tmp",
+          message: "Please listen to the recording",
+          linkedContext: "",
+          projectId,
+          modelSelection: audioSelection,
+          audio: { attachment, modelSelection: audioSelection },
+        };
+        // A quota fallback cannot hear the request. Keep the initial seed and
+        // explain the limit on an explicit retry without invoking either provider.
+        expect(yield* service.generateThreadTitle(voice)).toEqual({ title: "New thread" });
+        const error = yield* service
+          .generateThreadTitle({ ...voice, previousTitle: "Voice" })
+          .pipe(Effect.flip);
+        expect(error.detail).toContain("usage limit");
+        expect(audioCalls).toEqual([]);
+      }
     }
     expect(calls).toEqual([
       primaryState === "ready" || primaryState === "pending"
