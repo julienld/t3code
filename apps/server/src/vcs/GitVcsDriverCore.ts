@@ -772,6 +772,13 @@ function watchPrePushHook(progress: GitVcsDriver.ExecuteGitProgress | undefined)
   };
 }
 
+// Git includes account IDs and trust overrides in this diagnostic. Only name the local folder.
+export function gitOwnershipDetail(stderr: string, folder: string): string | null {
+  return /^fatal: detected dubious ownership in repository at /m.test(stderr)
+    ? `Git detected dubious ownership in ${JSON.stringify(folder)}.`
+    : null;
+}
+
 function gitFailureDetail(reason: GitCommandFailureReason | null): string {
   return (
     (reason === null ? undefined : GIT_FAILURE_REASON_DETAILS[reason]) ??
@@ -1886,7 +1893,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           return yield* new GitCommandError({
             ...gitCommandContext(commandInput),
             ...(reason === null ? {} : { reason }),
-            detail: detail ?? gitFailureDetail(reason),
+            detail:
+              detail ??
+              gitOwnershipDetail(stderr.text, path.basename(input.cwd) || input.cwd) ??
+              gitFailureDetail(reason),
             exitCode,
             stdoutLength: stdout.text.length,
             stderrLength: stderr.text.length,
@@ -2023,7 +2033,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           new GitCommandError({
             ...gitCommandContext({ operation, cwd, args }),
             ...(reason === null ? {} : { reason }),
-            detail: options.fallbackErrorDetail ?? detail ?? gitFailureDetail(reason),
+            detail:
+              options.fallbackErrorDetail ??
+              detail ??
+              gitOwnershipDetail(result.stderr, path.basename(cwd) || cwd) ??
+              gitFailureDetail(reason),
             ...(result.exitCode === null ? {} : { exitCode: result.exitCode }),
             stdoutLength: result.stdout.length,
             stderrLength: result.stderr.length,

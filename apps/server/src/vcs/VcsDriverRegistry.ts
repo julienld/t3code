@@ -8,8 +8,9 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
 import type { VcsDriverKind, VcsError, VcsRepositoryIdentity } from "@t3tools/contracts";
-import { VcsUnsupportedOperationError } from "@t3tools/contracts";
+import { VcsRepositoryDetectionError, VcsUnsupportedOperationError } from "@t3tools/contracts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
+import { gitOwnershipDetail } from "./GitVcsDriverCore.ts";
 import * as VcsProjectConfig from "./VcsProjectConfig.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
@@ -87,14 +88,22 @@ const make = Effect.gen(function* () {
     driver: VcsDriver.VcsDriver["Service"],
     cwd: string,
   ) {
-    // Status, review and source control show a repository Git cannot read as none at all.
-    // Checkpoints need the failure, so CheckpointStore asks the driver directly.
     const repository = yield* driver.detectRepository(cwd).pipe(
-      Effect.catchTags({
-        VcsProcessExitError: (error) =>
-          error.operation === GitVcsDriver.WORK_TREE_PROBE_OPERATION
-            ? Effect.succeed(null)
-            : Effect.fail(error),
+      Effect.mapError((error) => {
+        if (
+          error._tag !== "VcsProcessExitError" ||
+          error.operation !== GitVcsDriver.WORK_TREE_PROBE_OPERATION
+        ) {
+          return error;
+        }
+        const folder = path.basename(cwd) || cwd;
+        return new VcsRepositoryDetectionError({
+          operation: error.operation,
+          cwd,
+          detail:
+            gitOwnershipDetail(error.detail, folder) ??
+            `Git could not inspect ${JSON.stringify(folder)} (exit code ${error.exitCode}).`,
+        });
       }),
     );
     if (!repository) {

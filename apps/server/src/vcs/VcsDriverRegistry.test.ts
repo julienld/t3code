@@ -62,6 +62,39 @@ describe("VcsDriverRegistry", () => {
       Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     );
 
+  it.effect("keeps ownership failures quiet for status but safe and actionable for setup", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vcs-registry-" });
+      const cwd = path.join(root, "nested checkout");
+      yield* fs.makeDirectory(cwd);
+      const registry = yield* VcsDriverRegistry.VcsDriverRegistry;
+
+      assert.equal(yield* registry.detect({ cwd }), null);
+      const error = yield* Effect.flip(registry.resolve({ cwd }));
+      if (error._tag !== "VcsRepositoryDetectionError") assert.fail(error._tag);
+      assert.equal(error.detail, 'Git detected dubious ownership in "nested checkout".');
+      assert.notInclude(JSON.stringify(error), "S-1-5-21");
+      assert.notInclude(JSON.stringify(error), "safe.directory");
+    }).pipe(
+      Effect.provide(VcsDriverRegistry.layer),
+      Effect.provideService(VcsProcess.VcsProcess, {
+        run: () =>
+          Effect.succeed({
+            ...processOutput(""),
+            exitCode: ChildProcessSpawner.ExitCode(128),
+            stderr: [
+              "fatal: detected dubious ownership in repository at '/private/location'",
+              "is owned by: S-1-5-21-1234",
+              "git config --global --add safe.directory /private/location",
+            ].join("\n"),
+          }),
+      }),
+      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    ),
+  );
+
   it.effect("detects a repository created after a negative lookup", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
