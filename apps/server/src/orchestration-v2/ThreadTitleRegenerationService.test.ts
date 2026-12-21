@@ -527,9 +527,16 @@ describe("ThreadTitleRegenerationService", () => {
       }),
   );
 
-  it.effect(
-    "uses the original user WAV once per title request, including after a lost worker",
-    () =>
+  it.effect.each([
+    { creationSource: "web", name: "recording-1234567890123.wav", text: "" },
+    {
+      creationSource: "mobile",
+      name: "00000000-0000-4000-8000-000000000000.wav",
+      text: "Listen to the recording.",
+    },
+  ] as const)(
+    "uses the original $creationSource WAV once per title request, including after a lost worker",
+    ({ creationSource, name, text }) =>
       Effect.gen(function* () {
         const harness = makeHarness({
           generateTitle: () =>
@@ -549,7 +556,7 @@ describe("ThreadTitleRegenerationService", () => {
           const attachment = {
             type: "file" as const,
             id: ChatAttachmentId.make("voice-test-00000000-0000-4000-8000-000000000000-wav"),
-            name: "recording-1234567890123.wav",
+            name,
             mimeType: "audio/wav",
             sizeBytes: 32044,
           };
@@ -559,12 +566,12 @@ describe("ThreadTitleRegenerationService", () => {
             threadId,
             messageId,
             titleSeed: "Seed title",
-            text: "",
+            text,
             attachments: [attachment],
             modelSelection,
             dispatchMode: { type: "defer_start" },
             createdBy: "user",
-            creationSource: "web",
+            creationSource,
           });
           const kind = { type: "initial" as const, messageId };
           yield* service.execute({ threadId, requestId, kind });
@@ -585,9 +592,15 @@ describe("ThreadTitleRegenerationService", () => {
       }),
   );
 
-  it.effect.each(["reply", "title"] as const)(
-    "keeps one audio title on a desktop voice-only launch when the %s arrives first",
-    (first) =>
+  it.effect.each([
+    { first: "reply", outcome: "generated", seed: "Voice", expected: "Garden watering" },
+    { first: "title", outcome: "generated", seed: "Voice", expected: "Garden watering" },
+    { first: "title", outcome: "unchanged", seed: "Voice", expected: "Voice" },
+    { first: "reply", outcome: "unchanged", seed: "Voice Voice", expected: "Voice Voice" },
+    { first: "reply", outcome: "manual", seed: "Voice", expected: "My garden" },
+  ] as const)(
+    "keeps one desktop audio request for $first first, $outcome title and seed $seed",
+    ({ first, outcome, seed, expected }) =>
       Effect.gen(function* () {
         const checked = yield* Deferred.make<void>();
         const started = yield* Deferred.make<void>();
@@ -600,7 +613,7 @@ describe("ThreadTitleRegenerationService", () => {
           generateTitle: () =>
             Deferred.succeed(started, undefined).pipe(
               Effect.andThen(Deferred.await(release)),
-              Effect.as({ title: "Garden watering" }),
+              Effect.as({ title: outcome === "unchanged" ? "New thread" : "Garden watering" }),
             ),
         });
         yield* Effect.gen(function* () {
@@ -618,12 +631,20 @@ describe("ThreadTitleRegenerationService", () => {
             mimeType: "audio/wav",
             sizeBytes: 32044,
           };
+          const attachments = [attachment];
+          if (seed === "Voice Voice") {
+            attachments.push({
+              ...attachment,
+              id: ChatAttachmentId.make("voice-00000000-0000-4000-8000-000000000001-wav"),
+              name: "Voice 2.wav",
+            });
+          }
           yield* threads.dispatch({
             type: "thread.create",
             threadId,
             projectId,
             commandId: requestId,
-            title: "Voice",
+            title: seed,
             modelSelection,
             runtimeMode: "full-access",
             interactionMode: "default",
@@ -633,9 +654,9 @@ describe("ThreadTitleRegenerationService", () => {
             creationSource: "web",
             initialMessage: {
               messageId,
-              titleSeed: "Voice",
+              titleSeed: seed,
               text: "",
-              attachments: [attachment],
+              attachments,
               workspaceStrategy: { type: "root" },
             },
           });
@@ -670,14 +691,27 @@ describe("ThreadTitleRegenerationService", () => {
             ],
           });
           yield* Deferred.await(checked);
-          if (first === "reply") yield* finish;
+          if (first === "reply") {
+            const pending = yield* threads.getThreadRecords(threadId, []);
+            assert.equal(pending.thread.titleRegeneration?.requestId, requestId);
+            if (outcome === "manual") {
+              yield* threads.dispatch({
+                type: "thread.metadata.update",
+                commandId: CommandId.make("rename"),
+                threadId,
+                title: "My garden",
+              });
+            }
+            yield* finish;
+          }
           assert.equal(harness.generateThreadTitle.mock.calls.length, 1);
           assert.deepInclude(harness.generateThreadTitle.mock.calls[0]?.[0], {
             message: "",
             audio: { attachment, modelSelection },
           });
           const { thread } = yield* threads.getThreadRecords(threadId, []);
-          assert.equal(thread.title, "Garden watering");
+          assert.equal(thread.title, expected);
+          assert.equal(thread.titleRenamed, outcome === "manual");
           assert.isNotOk(thread.titleRegeneration);
           assert.equal(
             (yield* outbox.listByCommandId(CommandId.make(`command:voice-thread-title:${run.id}`)))
