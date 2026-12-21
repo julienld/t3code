@@ -54,12 +54,17 @@ const makeTestOrchestrationAdapter = (instanceId: ProviderInstanceId, driver: Pr
 const makeRecordingTextGeneration = (
   calls: ModelSelection[],
   replyJson: string,
-  options: { readonly investigatesCheckout?: boolean; readonly audioCalls?: ModelSelection[] } = {},
+  options: {
+    readonly investigatesCheckout?: boolean;
+    readonly audioCalls?: ModelSelection[];
+    readonly creditChecks?: ModelSelection[];
+  } = {},
 ) => {
   const runner: TextGenerationOperations.Runner = (request) =>
     Effect.sync(() => {
       calls.push(request.modelSelection);
       if (request.audioAttachment) options.audioCalls?.push(request.modelSelection);
+      if (request.checkAudioCredits) options.creditChecks?.push(request.modelSelection);
     }).pipe(Effect.andThen(TextGenerationOperations.decodeJsonReply(request, "Test", replyJson)));
   return TextGenerationOperations.fromRunner(
     "Test",
@@ -100,6 +105,8 @@ const PREFLIGHT_PRIMARY_STATES = [
   "ready",
   "pending",
   "exhausted",
+  "primary",
+  "secondary",
   "not installed",
   "disabled",
   "disabled, thread default model cannot generate text",
@@ -123,6 +130,8 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
     };
     const calls: ModelSelection[] = [];
     const audioCalls: ModelSelection[] = [];
+    const creditChecks: ModelSelection[] = [];
+    const planWindow = primaryState === "primary" || primaryState === "secondary";
     const audioSelection = { instanceId: primary, model: "test-audio" };
     const instances: ProviderInstance[] = [primary, fallback].map((instanceId) => {
       const driver = ProviderDriverKind.make(instanceId === primary ? "codex" : "claudeAgent");
@@ -172,11 +181,18 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
         ...(primaryState.startsWith("disabled") && instanceId === primary
           ? { enabled: false, status: "disabled" }
           : {}),
-        ...(primaryState === "exhausted" && instanceId === primary
+        ...((primaryState === "exhausted" || planWindow) && instanceId === primary
           ? {
               usageLimits: {
                 checkedAt: "1970-01-01T00:00:00Z",
-                windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 100 }],
+                windows: [
+                  {
+                    id: planWindow ? primaryState : "session",
+                    kind: "session",
+                    label: "Session",
+                    usedPercent: 100,
+                  },
+                ],
               },
             }
           : {}),
@@ -196,7 +212,7 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
         textGeneration: makeRecordingTextGeneration(
           calls,
           JSON.stringify({ title: "Generated title" }),
-          { audioCalls },
+          { audioCalls, creditChecks },
         ),
       };
     });
@@ -253,7 +269,7 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
       return;
     }
     expect(generated).toEqual(Exit.succeed({ title: "Generated title" }));
-    if (primaryState === "ready" || primaryState === "exhausted") {
+    if (primaryState === "ready" || primaryState === "exhausted" || planWindow) {
       const attachment = {
         type: "file" as const,
         id: ChatAttachmentId.make("recording"),
@@ -271,7 +287,8 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
       });
       expect(calls.pop()).toEqual(primaryState === "ready" ? audioSelection : threadDefault);
       expect(audioCalls).toEqual(primaryState === "ready" ? [audioSelection] : []);
-      if (primaryState === "exhausted") {
+      expect(creditChecks).toEqual([]);
+      if (primaryState === "exhausted" || planWindow) {
         const voice = {
           cwd: "/tmp",
           message: "Please listen to the recording",
@@ -280,14 +297,21 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
           modelSelection: audioSelection,
           audio: { attachment, modelSelection: audioSelection },
         };
-        // A quota fallback cannot hear the request. Keep the initial seed and
-        // explain the limit on an explicit retry without invoking either provider.
-        expect(yield* service.generateThreadTitle(voice)).toEqual({ title: "New thread" });
-        const error = yield* service
-          .generateThreadTitle({ ...voice, previousTitle: "Voice" })
-          .pipe(Effect.flip);
-        expect(error.detail).toContain("usage limit");
-        expect(audioCalls).toEqual([]);
+        if (planWindow) {
+          expect(yield* service.generateThreadTitle(voice)).toEqual({ title: "Generated title" });
+          expect(calls.pop()).toEqual(audioSelection);
+          expect(audioCalls).toEqual([audioSelection]);
+          expect(creditChecks).toEqual([audioSelection]);
+        } else {
+          // A quota fallback cannot hear the request. Keep the initial seed and
+          // explain the limit on an explicit retry without invoking either provider.
+          expect(yield* service.generateThreadTitle(voice)).toEqual({ title: "New thread" });
+          const error = yield* service
+            .generateThreadTitle({ ...voice, previousTitle: "Voice" })
+            .pipe(Effect.flip);
+          expect(error.detail).toContain("usage limit");
+          expect(audioCalls).toEqual([]);
+        }
       }
     }
     expect(calls).toEqual([

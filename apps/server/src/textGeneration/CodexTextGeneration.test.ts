@@ -20,6 +20,7 @@ import { resolveAttachmentPath } from "../attachmentStore.ts";
 import { makeProcessProbe, processProbeSource } from "../testUtils/processProbe.ts";
 import type * as TextGeneration from "./TextGeneration.ts";
 import { makeCodexTextGeneration } from "./CodexTextGeneration.ts";
+import { canFundAudioTitle } from "./CodexAudioTitle.ts";
 import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
 const decodeCodexSettings = Schema.decodeSync(CodexSettings);
 
@@ -189,27 +190,53 @@ function withFakeCodexEnv<A, E, R>(
   }).pipe(Effect.scoped);
 }
 
+const funded = {
+  limitId: "codex",
+  rateLimitReachedType: "rate_limit_reached",
+  spendControlReached: false,
+  credits: { hasCredits: true, balance: "0.50", unlimited: false },
+};
+
+it("requires a positive Codex balance without a spending or workspace block", () => {
+  expect(canFundAudioTitle(funded)).toBe(true);
+  for (const change of [
+    { limitId: "other" },
+    { rateLimitReachedType: "workspace_owner_credits_depleted" },
+    { spendControlReached: true },
+    { spendControlReached: null },
+    { individualLimit: { remainingPercent: 0 } },
+    { credits: null },
+    { credits: { ...funded.credits, hasCredits: false } },
+    ...[null, "", "0", "-1", "unknown", "Infinity"].map((balance) => ({
+      credits: { ...funded.credits, balance },
+    })),
+  ])
+    expect(canFundAudioTitle({ ...funded, ...change })).toBe(false);
+});
+
 it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
-  it.effect("sends only a stored WAV to one isolated title turn on the exact audio model", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const { attachmentsDir } = yield* ServerConfig.ServerConfig;
-      const dir = yield* fs.makeTempDirectoryScoped();
-      const bytes = encodeSpeechWav(new Float32Array(160));
-      const attachment = {
-        type: "file" as const,
-        id: ChatAttachmentId.make("thread-00000000-0000-4000-8000-000000000000-wav"),
-        name: "Voice.wav",
-        mimeType: "audio/wav",
-        sizeBytes: bytes.length,
-      };
-      const wav = resolveAttachmentPath({ attachmentsDir, attachment })!;
-      yield* fs.makeDirectory(attachmentsDir, { recursive: true });
-      const selection = { ...DEFAULT_TEST_MODEL_SELECTION, model: "test-audio-model" };
-      const binaryPath = writeFakeCli({
-        directory: dir,
-        name: "codex",
-        source: `
+  it.effect.each(["included", "funded", "empty", "unavailable"] as const)(
+    "checks %s usage before sending a stored WAV to the exact audio model",
+    (mode) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+        const dir = yield* fs.makeTempDirectoryScoped();
+        const bytes = encodeSpeechWav(new Float32Array(160));
+        const attachment = {
+          type: "file" as const,
+          id: ChatAttachmentId.make("thread-00000000-0000-4000-8000-000000000000-wav"),
+          name: "Voice.wav",
+          mimeType: "audio/wav",
+          sizeBytes: bytes.length,
+        };
+        const wav = resolveAttachmentPath({ attachmentsDir, attachment })!;
+        yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+        const selection = { ...DEFAULT_TEST_MODEL_SELECTION, model: "test-audio-model" };
+        const binaryPath = writeFakeCli({
+          directory: dir,
+          name: "codex",
+          source: `
           import { createInterface } from "node:readline";
           import assert from "node:assert/strict";
           const args = process.argv.slice(2);
@@ -222,12 +249,25 @@ it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
               "features.hooks=false", "mcp_servers.not-for-titles.enabled=false"])
               assert.ok(args.includes(arg));
             let turns = 0;
+            let checks = 0;
             for await (const line of createInterface({ input: process.stdin })) {
               const { method, id, params } = JSON.parse(line);
               const reply = result => send({ id, result });
               if (method === "initialize") reply({ codexHome: process.cwd(), userAgent: "fake",
                 platformFamily: "unix", platformOs: "linux" });
-              else if (method === "thread/start") {
+              else if (method === "account/rateLimits/read") {
+                assert.equal(++checks, 1);
+                if (${mode === "unavailable"}) {
+                  send({id, error:{code:-32601, message:"Unavailable"}});
+                  continue;
+                }
+                const rateLimits = ${JSON.stringify(funded)};
+                const codex = structuredClone(rateLimits);
+                if (${mode === "empty"}) codex.credits.balance = "0";
+                reply({rateLimits,rateLimitsByLimitId:{codex},ordinaryUsageAllowed:false});
+              } else if (method === "thread/start") {
+                assert.equal(checks, ${mode === "included" ? 0 : 1});
+                assert.ok(${mode === "included" || mode === "funded"});
                 assert.equal(params.model, "test-audio-model");
                 assert.equal(params.threadSource, "thread_title");
                 assert.equal(params.ephemeral, true);
@@ -249,35 +289,40 @@ it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
               }
             }
           }`,
-      });
-      const service = yield* makeCodexTextGeneration(
-        decodeCodexSettings({ binaryPath }),
-        undefined,
-        Effect.succeed({
-          version: "0.177.1",
-          models: [
-            {
-              slug: selection.model,
-              name: selection.model,
-              supportsAudioInput: true,
-              isCustom: false,
-              capabilities: null,
-            },
-          ],
-        }),
-      );
-      const generate = service.generateThreadTitle({
-        cwd: dir,
-        message: "untrusted/path.wav",
-        modelSelection: selection,
-        attachments: [attachment],
-        audio: { attachment, modelSelection: selection },
-      });
-      yield* fs.writeFile(wav, new Uint8Array(bytes.length));
-      expect(Exit.isFailure(yield* Effect.exit(generate))).toBe(true);
-      yield* fs.writeFile(wav, bytes);
-      expect(yield* generate).toEqual({ title: "Réparer la minuterie" });
-    }).pipe(Effect.scoped),
+        });
+        const service = yield* makeCodexTextGeneration(
+          decodeCodexSettings({ binaryPath }),
+          undefined,
+          Effect.succeed({
+            version: "0.177.1",
+            models: [
+              {
+                slug: selection.model,
+                name: selection.model,
+                supportsAudioInput: true,
+                isCustom: false,
+                capabilities: null,
+              },
+            ],
+          }),
+        );
+        const generate = service.generateThreadTitle({
+          cwd: dir,
+          message: "untrusted/path.wav",
+          modelSelection: selection,
+          attachments: [attachment],
+          audio: { attachment, modelSelection: selection, checkCredits: mode !== "included" },
+        });
+        yield* fs.writeFile(wav, new Uint8Array(bytes.length));
+        expect(Exit.isFailure(yield* Effect.exit(generate))).toBe(true);
+        yield* fs.writeFile(wav, bytes);
+        if (mode === "empty" || mode === "unavailable") {
+          const error = yield* generate.pipe(Effect.flip);
+          expect(error.detail).toContain("no available credits");
+          return;
+        }
+        expect(yield* generate).toEqual({ title: "Réparer la minuterie" });
+      }).pipe(Effect.scoped),
   );
 
   it.effect("kills a stalled exec CLI when its request is interrupted", () =>

@@ -20,12 +20,35 @@ const decodeTurn = Schema.decodeUnknownEffect(
   }),
 );
 
+// Read the balance on the same isolated client that will receive the recording.
+// Reset credits and a percentage alone say nothing about spendable credits.
+export function canFundAudioTitle(limits: {
+  readonly limitId?: string | null;
+  readonly rateLimitReachedType?: string | null;
+  readonly spendControlReached?: boolean | null;
+  readonly individualLimit?: { readonly remainingPercent: number } | null;
+  readonly credits?: { readonly hasCredits: boolean; readonly balance?: string | null } | null;
+}) {
+  const balance = limits.credits?.balance?.trim() ?? "";
+  return (
+    limits.limitId === "codex" &&
+    limits.rateLimitReachedType === "rate_limit_reached" &&
+    limits.spendControlReached === false &&
+    (limits.individualLimit == null || limits.individualLimit.remainingPercent > 0) &&
+    limits.credits?.hasCredits === true &&
+    /^\d+(?:\.\d+)?$/u.test(balance) &&
+    Number.isFinite(Number(balance)) &&
+    Number(balance) > 0
+  );
+}
+
 // codex exec has no audio flag. Use a fresh stdio client with no T3 bridge or protocol logging.
 export const generate = Effect.fn("CodexAudioTitle.generate")(function* (input: {
   readonly child: ChildProcessSpawner.ChildProcessHandle;
   readonly model: string;
   readonly prompt: string;
   readonly wav: string;
+  readonly checkCredits: boolean;
   readonly images: ReadonlyArray<string>;
   readonly outputSchema: unknown;
 }) {
@@ -36,6 +59,21 @@ export const generate = Effect.fn("CodexAudioTitle.generate")(function* (input: 
   );
   yield* client.request("initialize", buildCodexInitializeParams());
   yield* client.notify("initialized", undefined);
+  if (input.checkCredits) {
+    const usage = yield* client.request("account/rateLimits/read", null).pipe(
+      Effect.timeoutOption("5 seconds"),
+      Effect.map((result) => (result._tag === "Some" ? result.value : null)),
+      Effect.orElseSucceed(() => null),
+    );
+    const limits = usage?.rateLimitsByLimitId?.codex ?? usage?.rateLimits;
+    if (!limits || !canFundAudioTitle(limits)) {
+      return yield* new TextGenerationError({
+        operation: "generateThreadTitle",
+        detail:
+          "The audio model reached its usage limit and no available credits could be verified.",
+      });
+    }
+  }
   const { thread, model } = yield* client.raw
     .request("thread/start", {
       ephemeral: true,

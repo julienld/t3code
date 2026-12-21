@@ -66,7 +66,11 @@ export interface BranchNameGenerationResult {
 
 export interface ThreadTitleGenerationInput {
   /** Only the instance that handled this user message may receive its audio. */
-  audio?: { readonly attachment: ChatAttachment; readonly modelSelection: ModelSelection };
+  audio?: {
+    readonly attachment: ChatAttachment;
+    readonly modelSelection: ModelSelection;
+    readonly checkCredits?: boolean;
+  };
   linkedContext?: string | undefined;
   cwd: string;
   message: string;

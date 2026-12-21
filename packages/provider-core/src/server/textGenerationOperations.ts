@@ -37,6 +37,7 @@ export interface Request<S extends Schema.Top> {
   readonly modelSelection: ModelSelection;
   readonly attachments?: ReadonlyArray<ChatAttachment> | undefined;
   readonly audioAttachment?: ChatAttachment | undefined;
+  readonly checkAudioCredits?: boolean | undefined;
   /** Bounds the model's answer; a runner that times it itself excludes its provider's startup. */
   readonly responseTimeout?: `${number} ${Duration.Unit}` | undefined;
   /** Investigate cwd with read-only tools across turns; fail if the runner cannot guarantee read-only access. */
@@ -205,6 +206,7 @@ export function fromRunner(
       modelSelection: input.modelSelection,
       attachments: input.attachments,
       audioAttachment: input.audio?.attachment,
+      checkAudioCredits: input.audio?.checkCredits,
       ...buildThreadTitlePrompt({
         hasAudio: input.audio !== undefined,
         message: input.message,

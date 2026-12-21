@@ -237,21 +237,13 @@ export const make = Effect.gen(function* () {
             DateTime.toEpochMillis(yield* DateTime.now),
             model,
           );
-          // A different, explicitly selected text model can still use the text.
-          // An implicit quota fallback would only see the recording instructions.
-          if (
-            exhausted &&
-            input.modelSelection.instanceId === instanceId &&
-            input.modelSelection.model === model
-          ) {
-            // The title service treats this result as unchanged and keeps the seed.
-            if (input.previousTitle === undefined) return { title: "New thread" };
-            return yield* new TextGenerationError({
-              operation: "generateThreadTitle",
-              detail:
-                "The audio model reached its usage limit. Rename the thread or try again later.",
-            });
-          }
+          const sameSelection =
+            input.modelSelection.instanceId === instanceId && input.modelSelection.model === model;
+          // Only the original Codex account can verify a credit balance for this WAV.
+          const checkCredits =
+            sameSelection &&
+            provider.driver === "codex" &&
+            (exhausted?.id === "primary" || exhausted?.id === "secondary");
           const settings = yield* serverSettings.getSettings.pipe(Effect.orElseSucceed(() => null));
           if (
             settings &&
@@ -262,7 +254,7 @@ export const make = Effect.gen(function* () {
             provider.auth.status !== "unauthenticated" &&
             isProviderAvailable(provider) &&
             isProviderTextGenerationCapable(provider) &&
-            !exhausted &&
+            (!exhausted || checkCredits) &&
             provider.models.some(
               (candidate) =>
                 candidate.slug === model &&
@@ -274,10 +266,20 @@ export const make = Effect.gen(function* () {
               instanceId,
               instance.textGeneration.generateThreadTitle({
                 ...input,
-                audio,
+                audio: checkCredits ? { ...audio, checkCredits: true } : audio,
                 modelSelection: { instanceId, model },
               }),
             );
+          }
+          // A different, explicitly selected text model can still use the text.
+          // An implicit quota fallback would only see the recording instructions.
+          if (exhausted && sameSelection) {
+            if (input.previousTitle === undefined) return { title: "New thread" };
+            return yield* new TextGenerationError({
+              operation: "generateThreadTitle",
+              detail:
+                "The audio model reached its usage limit. Rename the thread or try again later.",
+            });
           }
         }
       }
