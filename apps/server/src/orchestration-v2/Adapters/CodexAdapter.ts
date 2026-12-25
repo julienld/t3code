@@ -4682,13 +4682,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           let sendAudio: boolean | undefined;
           let audioBytes = 0;
           let decodedAudioBytes = 0;
-          let oversizedAudio = false;
-          for (const attachment of message.attachments) {
+          let firstPathOnly: number | undefined;
+          for (const [index, attachment] of message.attachments.entries()) {
             if (isProviderNativeImageAttachment(attachment)) {
               inputItems.push(yield* resolveCodexAttachment(attachment));
               continue;
             }
-            if (attachment.type !== "file") continue;
+            if (attachment.type !== "file" || firstPathOnly !== undefined) continue;
             const extension = attachmentFileExtension(attachment.name);
             if (!codexAudioExtensions.has(extension)) continue;
             sendAudio ??=
@@ -4703,31 +4703,29 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               attachment,
             });
             if (path === null) continue;
-            if (
-              oversizedAudio ||
-              audioBytes > codexEncodedAudioBudget ||
-              decodedAudioBytes > codexDecodedAudioBudget
-            ) {
-              continue;
-            }
-            const audio = yield* nativeAudioBytes(
-              path,
-              extension,
+            const remainingBytes = Math.min(
+              codexAudioFileBudget,
               codexEncodedAudioBudget - audioBytes,
             );
+            const audio = yield* nativeAudioBytes(path, extension, remainingBytes);
             if (audio === undefined) continue;
-            oversizedAudio ||= audio.size > codexAudioFileBudget;
+            // Keep a contiguous prefix so later recordings never play ahead of a missing one.
+            if (
+              audio.size > remainingBytes ||
+              decodedAudioBytes + audio.decoded > codexDecodedAudioBudget
+            ) {
+              firstPathOnly = index + 1;
+              continue;
+            }
             audioBytes += audio.size;
             decodedAudioBytes += audio.decoded;
             inputItems.push({ type: "localAudio", path });
           }
-          // Send audio natively only when every clip and the request as a whole fit Codex's limits.
-          if (
-            oversizedAudio ||
-            audioBytes > codexEncodedAudioBudget ||
-            decodedAudioBytes > codexDecodedAudioBudget
-          ) {
-            return inputItems.filter((item) => item.type !== "localAudio");
+          if (firstPathOnly !== undefined) {
+            inputItems.push({
+              type: "text",
+              text: `[Audio limit reached at attachment ${firstPathOnly} in the list above. From there on, recordings are referenced by path only. If needed, review them in order before acting and track the file and time offset to avoid replaying earlier audio.]`,
+            });
           }
           if (inputItems.length === 0) {
             return yield* toProtocolError("Turn requires non-empty text or attachments.");

@@ -2879,7 +2879,7 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
   );
 
   // regression: #60027 five 16 kHz recordings fit in 50 MiB on disk but not Codex's decoded budget
-  it.effect.each(["wav", "mp3"])("skips over-budget native audio (%s)", (format) =>
+  it.effect.each(["wav", "mp3"])("keeps audio up to the decoded limit (%s)", (format) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const attachmentsDir = yield* fs.makeTempDirectoryScoped();
@@ -2923,12 +2923,83 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
           },
         ]),
       });
-      yield* thread.turn("", { attachments: clips });
+      yield* thread.turn("Compare the recordings.", { attachments: clips });
       const turnStart = controller.requests().find((request) => request.method === "turn/start")
-        ?.params as { readonly input?: ReadonlyArray<{ readonly type?: string }> };
+        ?.params as {
+        readonly input: ReadonlyArray<{ type: string; text?: string; path?: string }>;
+      };
+      const paths = clips.map((attachment) =>
+        resolveAttachmentPath({ attachmentsDir, attachment })!,
+      );
       assert.deepEqual(
-        (turnStart?.input ?? []).filter((item) => item.type === "localAudio"),
-        [],
+        turnStart.input.filter((item) => item.type === "localAudio").map((item) => item.path),
+        paths.slice(0, 4),
+      );
+      const prompt = turnStart.input.map((item) => item.text).join("");
+      assert.include(prompt, "Compare the recordings.");
+      for (const path of paths) assert.include(prompt, path);
+      assert.include(prompt, "attachment 5");
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("does not skip ahead to a smaller clip after hitting the batch size limit", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const attachmentsDir = yield* fs.makeTempDirectoryScoped();
+      const clips = [30 * 1024 * 1024, 21 * 1024 * 1024, 46].map((sizeBytes, index) => ({
+        type: "file" as const,
+        id: `part-${index}`,
+        name: "recording.wav",
+        mimeType: "audio/wav",
+        sizeBytes,
+      }));
+      const header = Buffer.from(
+        "524946460000000057415645666d74201000000001000100c05d000080bb0000020010006461746100000000",
+        "hex",
+      );
+      const paths: string[] = [];
+      for (const clip of clips) {
+        const path = resolveAttachmentPath({ attachmentsDir, attachment: clip })!;
+        paths.push(path);
+        header.writeUInt32LE(clip.sizeBytes - 8, 4);
+        header.writeUInt32LE(clip.sizeBytes - 44, 40);
+        yield* fs.writeFile(path, header);
+        yield* fs.truncate(path, clip.sizeBytes);
+      }
+      const { thread, controller } = yield* openCodexHarness({
+        scenario: "codex-ordered-audio-overflow",
+        attachmentsDir,
+        models: Effect.succeed([
+          {
+            slug: CODEX_TEST_MODEL_SELECTION.model,
+            name: "Test model",
+            isCustom: false,
+            capabilities: null,
+            supportsAudioInput: true,
+          },
+        ]),
+      });
+      const image = {
+        type: "image" as const,
+        id: "photo",
+        name: "photo.webp",
+        mimeType: "image/webp",
+        sizeBytes: webp.length,
+      };
+      yield* fs.writeFile(resolveAttachmentPath({ attachmentsDir, attachment: image })!, webp);
+      yield* thread.turn("", { attachments: [...clips, image] });
+      const turnStart = controller.requests().find((request) => request.method === "turn/start")
+        ?.params as {
+        readonly input: ReadonlyArray<{ type: string; text?: string; path?: string }>;
+      };
+      assert.deepEqual(
+        turnStart.input.filter((item) => item.type === "localAudio").map((item) => item.path),
+        paths.slice(0, 1),
+      );
+      assert.include(turnStart.input.map((item) => item.text).join(""), "attachment 2");
+      assert.lengthOf(
+        turnStart.input.filter((item) => item.type === "image"),
+        1,
       );
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
