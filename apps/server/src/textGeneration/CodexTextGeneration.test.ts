@@ -18,6 +18,7 @@ import { ChatAttachmentId, CodexSettings, ProviderInstanceId } from "@t3tools/co
 import * as ServerConfig from "../config.ts";
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import { makeProcessProbe, processProbeSource } from "../testUtils/processProbe.ts";
+import { makeLongVoiceReader } from "../provider/CodexLongVoice.ts";
 import type * as TextGeneration from "./TextGeneration.ts";
 import { makeCodexTextGeneration } from "./CodexTextGeneration.ts";
 import { canFundAudioTitle } from "./CodexAudioTitle.ts";
@@ -579,5 +580,118 @@ it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
           }),
       );
     }),
+  );
+
+  it.effect(
+    "splits at a pause, preserves every sample, restores offsets and removes the temporary audio",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const attachmentsDir = yield* fs.makeTempDirectoryScoped();
+        const samples = new Uint8Array(932 * 32_000).fill(0x33);
+        samples.fill(0, 844 * 32_000, 845 * 32_000);
+        const data = encodeSpeechWav({ s16le: samples });
+        const attachment = {
+          type: "file" as const,
+          id: ChatAttachmentId.make("voice-long"),
+          name: "Voice.wav",
+          mimeType: "audio/wav",
+          sizeBytes: data.length,
+        };
+        const source = resolveAttachmentPath({ attachmentsDir, attachment })!;
+        yield* fs.writeFile(source, data);
+        const clips: string[] = [];
+        let incomplete = false;
+        const reader = makeLongVoiceReader({
+          fs,
+          path,
+          attachmentsDir,
+          minutes: undefined,
+          listen: ({ wav }) =>
+            Effect.gen(function* () {
+              clips.push(wav);
+              const chunk = (yield* fs.readFile(wav).pipe(Effect.orDie)).subarray(44);
+              const first = chunk.length > 800 * 32_000;
+              const offset = first ? 0 : samples.length - chunk.length;
+              expect(
+                Buffer.from(chunk).equals(samples.subarray(offset, offset + chunk.length)),
+              ).toBe(true);
+              return {
+                complete: !incomplete,
+                passages: [
+                  {
+                    from: 0,
+                    to: chunk.length / 32_000,
+                    words: first ? "Quinze" : "Non, douze",
+                    delivery: "",
+                    unclear: first ? "" : "douze",
+                  },
+                ],
+              };
+            }),
+        });
+        const result = yield* reader([attachment], DEFAULT_TEST_MODEL_SELECTION);
+        expect(clips).toHaveLength(2);
+        expect(result).toContain('"to":844.88');
+        expect(result).toContain('"from":844.88');
+        expect(result).toContain('"to":932');
+        expect(result).toContain('"unclear":"douze"');
+        expect(result!.indexOf("Quinze")).toBeLessThan(result!.indexOf("Non, douze"));
+        incomplete = true;
+        expect(
+          Exit.isFailure(yield* Effect.exit(reader([attachment], DEFAULT_TEST_MODEL_SELECTION))),
+        ).toBe(true);
+        for (const wav of clips) expect(yield* fs.exists(wav)).toBe(false);
+        expect(yield* fs.exists(source)).toBe(true);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("triggers on total voice duration only, preserving original attachment ordinals", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const attachmentsDir = yield* fs.makeTempDirectoryScoped();
+      const data = encodeSpeechWav({ s16le: new Uint8Array(32_000) });
+      const clips = ["one", "two"].map((id) => ({
+        type: "file" as const,
+        id: ChatAttachmentId.make(id),
+        name: "recording-1798171453000.wav",
+        mimeType: "audio/wav",
+        sizeBytes: data.length,
+      }));
+      for (const attachment of clips)
+        yield* fs.writeFile(resolveAttachmentPath({ attachmentsDir, attachment })!, data);
+      let calls = 0;
+      const reader = (minutes: string) =>
+        makeLongVoiceReader({
+          fs,
+          path,
+          attachmentsDir,
+          minutes,
+          listen: () =>
+            Effect.sync(() => {
+              calls++;
+              return {
+                complete: true,
+                passages: [{ from: 0, to: 1, words: "", delivery: "silence", unclear: "" }],
+              };
+            }),
+        });
+      const selection = DEFAULT_TEST_MODEL_SELECTION;
+      expect(yield* reader("0")(clips, selection)).toBeUndefined();
+      expect(yield* reader("0.03")(clips.slice(0, 1), selection)).toBeUndefined();
+      expect(
+        yield* reader("0.03")([...clips, { ...clips[0]!, name: "interview.wav" }], selection),
+      ).toBeUndefined();
+      expect(calls).toBe(0);
+      const notes = yield* reader("0.03")(
+        [{ ...clips[0]!, name: "notes.txt", mimeType: "text/plain" }, ...clips],
+        selection,
+      );
+      expect(calls).toBe(2);
+      expect(notes).toContain('"attachment":2');
+      expect(notes).toContain('"attachment":3');
+    }).pipe(Effect.scoped),
   );
 });

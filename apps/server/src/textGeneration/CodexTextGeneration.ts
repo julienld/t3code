@@ -18,6 +18,7 @@ import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 
 import { attachmentFileExtension, resolveAttachmentPath } from "../attachmentStore.ts";
 import { isCodexAudio } from "../provider/CodexAudio.ts";
+import { makeLongVoiceReader, VoiceNotes } from "../provider/CodexLongVoice.ts";
 import * as CodexAudioTitle from "./CodexAudioTitle.ts";
 import * as ServerConfig from "../config.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
@@ -266,6 +267,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
   const runCodexJson = Effect.fn("runCodexJson")(function* <S extends Schema.Top>({
     operation,
     cwd,
+    voiceSegment,
     prompt,
     outputSchema: outputSchemaJson,
     modelSelection,
@@ -273,7 +275,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     audioAttachment,
     checkAudioCredits,
     investigate,
-  }: TextGenerationOperations.Request<S>): Effect.fn.Return<
+  }: TextGenerationOperations.Request<S> & { readonly voiceSegment?: string }): Effect.fn.Return<
     S["Type"],
     TextGenerationError,
     S["DecodingServices"]
@@ -340,7 +342,10 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         launchArgs: codexMcpListLaunchArgs(launchArgs),
       });
       const mcpServersOff = codexMcpServersOff(enabledMcpServers);
-      const execLaunchArgs = codexExecLaunchArgs(launchArgs, audioAttachment !== undefined);
+      const execLaunchArgs = codexExecLaunchArgs(
+        launchArgs,
+        audioAttachment !== undefined || voiceSegment !== undefined,
+      );
       // A user's daybreak=true fails models without Daybreak. Strict config rejects the key
       // before Codex 0.161. Probe the executable because discovery may predate a CLI replacement.
       // Unknown versions leave the key unset.
@@ -374,43 +379,54 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         ...(disableDaybreak ? ["--config", "daybreak=false"] : []),
         ...(serviceTier ? ["--config", `service_tier="${serviceTier}"`] : []),
       ];
-      if (audioAttachment) {
+      if (audioAttachment || voiceSegment !== undefined) {
         const failed = new TextGenerationError({
           operation,
-          detail: "Codex could not generate an audio title.",
+          detail: voiceSegment
+            ? "Codex could not listen to a voice segment."
+            : "Codex could not generate an audio title.",
         });
         if (
-          operation !== "generateThreadTitle" ||
           resolved ||
           model !== requestedModel ||
-          !models.some((candidate) => candidate.slug === model && candidate.supportsAudioInput) ||
-          audioAttachment.type !== "file" ||
-          attachmentFileExtension(audioAttachment.name) !== ".wav"
+          !models.some((candidate) => candidate.slug === model && candidate.supportsAudioInput)
         )
           return yield* failed;
-        const wav = resolveAttachmentPath({
-          attachmentsDir: serverConfig.attachmentsDir,
-          attachment: audioAttachment,
-        });
+        // Only the private reader can supply a segment. Title inputs must still resolve in the attachment store.
+        const wav =
+          voiceSegment ??
+          (audioAttachment &&
+            resolveAttachmentPath({
+              attachmentsDir: serverConfig.attachmentsDir,
+              attachment: audioAttachment,
+            }));
         if (!wav || !path.isAbsolute(wav)) return yield* failed;
-        const valid = yield* Effect.gen(function* () {
-          const root = yield* fileSystem.realPath(serverConfig.attachmentsDir);
-          const canonical = yield* fileSystem.realPath(wav);
-          if (canonical !== path.join(root, path.basename(wav))) return false;
-          const file = yield* fileSystem.open(wav);
-          const stat = yield* file.stat;
-          const size = Number(stat.size);
-          return (
-            stat.type === "File" &&
-            size === audioAttachment.sizeBytes &&
-            size <= 50 * 1024 * 1024 &&
-            (yield* isCodexAudio(file, ".wav", size))
+        if (voiceSegment === undefined) {
+          if (
+            operation !== "generateThreadTitle" ||
+            audioAttachment?.type !== "file" ||
+            attachmentFileExtension(audioAttachment.name) !== ".wav"
+          )
+            return yield* failed;
+          const valid = yield* Effect.gen(function* () {
+            const root = yield* fileSystem.realPath(serverConfig.attachmentsDir);
+            const canonical = yield* fileSystem.realPath(wav);
+            if (canonical !== path.join(root, path.basename(wav))) return false;
+            const file = yield* fileSystem.open(wav);
+            const stat = yield* file.stat;
+            const size = Number(stat.size);
+            return (
+              stat.type === "File" &&
+              size === audioAttachment.sizeBytes &&
+              size <= 50 * 1024 * 1024 &&
+              (yield* isCodexAudio(file, ".wav", size))
+            );
+          }).pipe(
+            Effect.scoped,
+            Effect.orElseSucceed(() => false),
           );
-        }).pipe(
-          Effect.scoped,
-          Effect.orElseSucceed(() => false),
-        );
-        if (!valid) return yield* failed;
+          if (!valid) return yield* failed;
+        }
         const spawn = yield* resolveSpawnCommand(
           binary,
           [
@@ -450,6 +466,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
                 prompt,
                 images: imagePaths,
                 outputSchema,
+                voiceSegment: voiceSegment !== undefined,
               }),
             ),
             Effect.mapError((error) => (isTextGenerationError(error) ? error : failed)),
@@ -542,7 +559,9 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
 
     const output = yield* runCodexCommand().pipe(
       Effect.scoped,
-      Effect.timeoutOption(investigate?.timeoutMs ?? CODEX_TIMEOUT_MS),
+      Effect.timeoutOption(
+        voiceSegment ? "10 minutes" : (investigate?.timeoutMs ?? CODEX_TIMEOUT_MS),
+      ),
       Effect.flatMap(
         Option.match({
           onNone: () =>
@@ -562,14 +581,31 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
             new TextGenerationError({
               operation,
               detail: "Codex returned invalid structured output.",
-              ...(audioAttachment ? {} : { cause }),
+              ...(audioAttachment || voiceSegment ? {} : { cause }),
             }),
           ),
       }),
     );
   });
 
-  return TextGenerationOperations.fromRunner("CodexTextGeneration", runCodexJson, {
-    enforcesOutputSchema: true,
-  });
+  return {
+    ...TextGenerationOperations.fromRunner("CodexTextGeneration", runCodexJson, {
+      enforcesOutputSchema: true,
+    }),
+    readLongVoice: makeLongVoiceReader({
+      fs: fileSystem,
+      path,
+      attachmentsDir: serverConfig.attachmentsDir,
+      minutes: resolvedEnvironment.T3CODE_CODEX_LONG_VOICE_MINUTES,
+      listen: ({ cwd, wav, prompt, modelSelection }) =>
+        runCodexJson({
+          operation: "generateTranscriptionPostProcessing",
+          cwd,
+          prompt,
+          modelSelection,
+          voiceSegment: wav,
+          outputSchema: VoiceNotes,
+        }),
+    }),
+  };
 });
