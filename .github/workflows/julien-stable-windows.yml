@@ -5,8 +5,12 @@ on:
     - cron: "23 8 * * *"
   workflow_dispatch:
     inputs:
+      upstream_tag:
+        description: Optional base tag for a patch of the latest published fork (for example v0.1.17)
+        required: false
+        type: string
       revision:
-        description: Build revision for the current upstream stable
+        description: Build revision for the selected upstream stable
         default: "1"
         type: string
 
@@ -30,10 +34,18 @@ jobs:
       - id: release
         env:
           GH_TOKEN: ${{ github.token }}
+          PATCH_BASE: ${{ inputs.upstream_tag }}
           REVISION: ${{ inputs.revision || '1' }}
         run: |
           set -euo pipefail
-          upstream=$(gh api repos/pingdotgg/t3code/releases/latest \
+          release=latest
+          if [[ -n "$PATCH_BASE" ]]; then
+            [[ "$PATCH_BASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            current=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+            [[ "$current" == "julien/$PATCH_BASE-r"* ]]
+            release="tags/$PATCH_BASE"
+          fi
+          upstream=$(gh api "repos/pingdotgg/t3code/releases/$release" \
             --jq 'select(.draft == false and .prerelease == false) | .tag_name')
           [[ "$upstream" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$REVISION" =~ ^[1-9][0-9]{0,3}$ ]]
@@ -150,7 +162,7 @@ jobs:
       - name: Test voice titles and provider isolation
         working-directory: apps/server
         run: |
-          node ../../node_modules/vite-plus/bin/vp test run --config vite.config.ts --maxWorkers=1 src/textGeneration/CodexTextGeneration.test.ts src/textGeneration/TextGeneration.test.ts src/orchestration-v2/ThreadTitleRegenerationService.test.ts src/environment/ServerEnvironment.test.ts
+          node ../../node_modules/vite-plus/bin/vp test run --config vite.config.ts --maxWorkers=1 src/textGeneration/CodexTextGeneration.test.ts src/orchestration-v2/Adapters/CodexAdapter.test.ts src/textGeneration/TextGeneration.test.ts src/orchestration-v2/ThreadTitleRegenerationService.test.ts src/environment/ServerEnvironment.test.ts
 
       - name: Test Windows worktree recovery
         working-directory: apps/server
