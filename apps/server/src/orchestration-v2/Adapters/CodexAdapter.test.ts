@@ -3,6 +3,7 @@ import * as CodexSampleUsage from "../../usage/CodexSampleUsage.ts";
 import { ServerConfig } from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
+import { encodeSpeechWav } from "@t3tools/shared/speech";
 import { recordCodexSteers } from "./CodexSteerReceipts.ts";
 import {
   makeProviderTextDeltaCoalescer,
@@ -654,6 +655,7 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     readonly compatibility?: CodexAdapter.CodexAdapterOptions["compatibility"];
     readonly onUsageLimits?: CodexAdapter.CodexAdapterOptions["onUsageLimits"];
     readonly models?: CodexAdapter.CodexAdapterOptions["models"];
+    readonly readLongVoice?: CodexAdapter.CodexAdapterOptions["readLongVoice"];
     readonly sampleUsage?: CodexAdapter.CodexAdapterOptions["sampleUsage"];
     readonly promptSuggestions?: Effect.Effect<boolean>;
     readonly backgroundCompaction?: Effect.Effect<boolean>;
@@ -689,6 +691,7 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     ...(options.compatibility === undefined ? {} : { compatibility: options.compatibility }),
     ...(options.onUsageLimits === undefined ? {} : { onUsageLimits: options.onUsageLimits }),
     ...(options.models === undefined ? {} : { models: options.models }),
+    ...(options.readLongVoice === undefined ? {} : { readLongVoice: options.readLongVoice }),
     digest: yield* Digest.Digest,
     fileSystem: yield* FileSystem.FileSystem,
     idAllocator: yield* IdAllocator.IdAllocatorV2,
@@ -3002,6 +3005,71 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
         1,
       );
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "sends ordered listener notes instead of reloading voice while keeping paths, text and images",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const attachmentsDir = yield* fs.makeTempDirectoryScoped();
+        const clip = {
+          type: "file" as const,
+          id: "long",
+          name: "Voice.wav",
+          mimeType: "audio/wav",
+          sizeBytes: 28_800_044,
+        };
+        const image = {
+          type: "image" as const,
+          id: "photo",
+          name: "photo.webp",
+          mimeType: "image/webp",
+          sizeBytes: webp.length,
+        };
+        const wav = resolveAttachmentPath({ attachmentsDir, attachment: clip })!;
+        const header = Buffer.from(encodeSpeechWav({ s16le: new Uint8Array(0) }));
+        header.writeUInt32LE(clip.sizeBytes - 8, 4);
+        header.writeUInt32LE(clip.sizeBytes - 44, 40);
+        yield* fs.writeFile(wav, header);
+        yield* fs.truncate(wav, clip.sizeBytes);
+        yield* fs.writeFile(resolveAttachmentPath({ attachmentsDir, attachment: image })!, webp);
+        const calls: string[] = [];
+        const { thread, controller } = yield* openCodexHarness({
+          scenario: "long-voice",
+          attachmentsDir,
+          models: Effect.succeed([
+            {
+              slug: CODEX_TEST_MODEL_SELECTION.model,
+              name: "Test",
+              isCustom: false,
+              capabilities: null,
+              supportsAudioInput: true,
+            },
+          ]),
+          readLongVoice: (attachments, selection) =>
+            Effect.sync(() => {
+              calls.push(selection.model);
+              assert.deepEqual(
+                attachments.map((a) => a.id),
+                [clip.id, image.id],
+              );
+              return "[T3 long voice] Keep the correction.";
+            }),
+        });
+        yield* thread.turn("Consider both.", { attachments: [clip, image] });
+        const start = controller.requests().find((r) => r.method === "turn/start")?.params as {
+          input: ReadonlyArray<{ type: string; text?: string }>;
+        };
+        assert.deepEqual(calls, [CODEX_TEST_MODEL_SELECTION.model]);
+        assert.deepEqual(
+          start.input.map((item) => item.type),
+          ["text", "text", "image"],
+        );
+        assert.include(start.input[0]!.text!, wav);
+        assert.include(start.input[0]!.text!, "Consider both.");
+        assert.include(start.input[1]!.text!, "Keep the correction.");
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   // regression: #61812 Codex limits each audio data URL to 50 MiB of base64, not of file bytes

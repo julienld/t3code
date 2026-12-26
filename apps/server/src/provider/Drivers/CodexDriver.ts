@@ -314,6 +314,8 @@ export const CodexDriver: ProviderDriver<
           },
           {
             onUsageLimits: (update) => snapshot.applyUsageLimits(update),
+            readLongVoice: (attachments, selection) =>
+              textGeneration.readLongVoice(attachments, selection),
             usageLogin: () => login,
             models: Effect.suspend(() => snapshot.getSnapshot).pipe(
               Effect.map((value) => value.models),

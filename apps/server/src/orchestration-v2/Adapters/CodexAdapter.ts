@@ -147,6 +147,7 @@ import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+import type { ReadLongVoice } from "../../provider/CodexLongVoice.ts";
 import {
   codexAudioExtensions,
   codexDecodedAudioBudget,
@@ -2293,7 +2294,7 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
     Pick<CodexAdapterOptions, "viewedIdlePolicy">,
   hooks: Pick<
     CodexAdapterOptions,
-    "onUsageLimits" | "usageLogin" | "resolveRuntime" | "compatibility" | "models"
+    "onUsageLimits" | "usageLogin" | "resolveRuntime" | "compatibility" | "models" | "readLongVoice"
   > = {},
 ) {
   const clientFactory = yield* CodexAppServerClientFactory;
@@ -2359,6 +2360,7 @@ export interface CodexAdapterOptions {
   readonly usageLogin?: () => { readonly account: string };
   /** The provider's published models, read per turn for catalog defaults. */
   readonly models?: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
+  readonly readLongVoice?: ReadLongVoice;
   readonly resolveRuntime?: Effect.Effect<CodexEffectiveRuntime, ProviderSetupError, Scope.Scope>;
   readonly compatibility?: (
     version: string,
@@ -4658,10 +4660,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           Effect.orElseSucceed(() => undefined),
         );
 
+        // A goal restart can rebuild the text of the same message before turn/start.
+        const voiceNotes = new WeakMap<ReadonlyArray<ChatAttachment>, string>();
         const toCodexInput = Effect.fn("CodexAdapter.toCodexInput")(function* (
           message: ProviderAdapter.ProviderAdapterTurnMessage,
-          model: string,
+          selection: ModelSelection,
         ) {
+          const model = selection.model;
           const inputItems: Array<CodexSchema.V2TurnStartParams__UserInput> = [];
           const text = yield* providerMessageTextWithAttachmentPaths({
             text: codexSkillMentionText(message.text),
@@ -4680,6 +4685,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             });
           }
           let sendAudio: boolean | undefined;
+          let listened = false;
           let audioBytes = 0;
           let decodedAudioBytes = 0;
           let firstPathOnly: number | undefined;
@@ -4688,15 +4694,35 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               inputItems.push(yield* resolveCodexAttachment(attachment));
               continue;
             }
-            if (attachment.type !== "file" || firstPathOnly !== undefined) continue;
+            if (attachment.type !== "file" || firstPathOnly !== undefined || listened) continue;
             const extension = attachmentFileExtension(attachment.name);
             if (!codexAudioExtensions.has(extension)) continue;
-            sendAudio ??=
-              adapterOptions.resolveRuntime === undefined &&
-              adapterOptions.models !== undefined &&
-              (yield* adapterOptions.models).some(
-                (candidate) => candidate.slug === model && candidate.supportsAudioInput,
-              );
+            if (sendAudio === undefined) {
+              sendAudio =
+                adapterOptions.resolveRuntime === undefined &&
+                adapterOptions.models !== undefined &&
+                (yield* adapterOptions.models).some(
+                  (candidate) => candidate.slug === model && candidate.supportsAudioInput,
+                );
+              if (
+                sendAudio &&
+                extension === ".wav" &&
+                message.createdBy === "user" &&
+                adapterOptions.readLongVoice
+              ) {
+                const notes =
+                  voiceNotes.get(message.attachments) ??
+                  (yield* adapterOptions
+                    .readLongVoice(message.attachments, selection)
+                    .pipe(Effect.mapError((error) => toProtocolError(error.detail))));
+                if (notes !== undefined) {
+                  voiceNotes.set(message.attachments, notes);
+                  inputItems.push({ type: "text", text: notes });
+                  listened = true;
+                  continue;
+                }
+              }
+            }
             if (!sendAudio) continue;
             const path = resolveAttachmentPath({
               attachmentsDir: serverConfig.attachmentsDir,
@@ -9186,7 +9212,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   ? codexInput
                   : yield* toCodexInput(
                       withRestartGoalContext(turnInput.message, activeGoal),
-                      turnInput.modelSelection.model,
+                      turnInput.modelSelection,
                     );
             }
             pendingTurn.hasPrompt = input.length > 0;
@@ -9490,7 +9516,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                       ...turnInput.message,
                       text: `This thread's goal is already set. Do not call create_goal. Start working on it now: ${command.objective}`,
                     },
-                    turnInput.modelSelection.model,
+                    turnInput.modelSelection,
                   )
                 : Effect.succeed([]),
             );
@@ -10018,7 +10044,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 return yield* activateGoal(
                   turnInput,
                   nativeThreadId,
-                  toCodexInput(turnInput.message, turnInput.modelSelection.model),
+                  toCodexInput(turnInput.message, turnInput.modelSelection),
                 );
               }
               // Not in startNativeTurn: a retry would replay its captured, possibly stale title.
@@ -10028,7 +10054,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               yield* startNativeTurn(
                 turnInput,
                 turnInput.resume !== true
-                  ? yield* toCodexInput(turnInput.message, turnInput.modelSelection.model)
+                  ? yield* toCodexInput(turnInput.message, turnInput.modelSelection)
                   : [],
                 continuesRestartGoal,
               );
@@ -10077,11 +10103,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               }
 
               yield* applyServiceTier(threadId, turnInput.modelSelection);
-              const codexInput = yield* toCodexInput(
-                turnInput.message,
-                reroutedTurnModels.get(activeTurn.nativeTurnId) ??
+              const codexInput = yield* toCodexInput(turnInput.message, {
+                ...activeTurn.input.modelSelection,
+                model:
+                  reroutedTurnModels.get(activeTurn.nativeTurnId) ??
                   activeTurn.input.modelSelection.model,
-              );
+              });
               // turn/steer takes no additionalContext, so notes the thread has not been sent go
               // as quoted user input, the way restoreAdditionalContext resends them.
               const sentContext = (yield* Ref.get(additionalContextByThread)).get(threadId);
