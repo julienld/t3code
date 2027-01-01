@@ -107,7 +107,8 @@ jobs:
       UPSTREAM_TAG: ${{ needs.select.outputs.upstream_tag }}
       FORK_TAG: ${{ needs.select.outputs.fork_tag }}
     steps:
-      - name: Enable long Git paths
+      - &paths
+        name: Enable long Git paths
         run: git config --global core.longpaths true
 
       - name: Check out the stable commit
@@ -189,12 +190,14 @@ jobs:
           "tag_exists=$($tagExists.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           "version=$version" >> $env:GITHUB_OUTPUT
 
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+      - &setup
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: ${{ steps.source.outputs.node }}
           package-manager-cache: false
 
-      - name: Install pinned dependencies
+      - &install
+        name: Install pinned dependencies
         env:
           PNPM_VERSION: ${{ steps.source.outputs.pnpm }}
         run: |
@@ -208,17 +211,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (!(Test-Path node_modules/vite-plus/bin/vp)) { throw 'Pinned test runner is absent after install' }
 
-      - name: Test browser routing and permission checks
+      - &routing
+        name: Test browser routing and permission checks
         working-directory: apps/server
         run: |
           node ../../node_modules/vite-plus/bin/vp test run --config vite.config.ts src/provider/CodexDeveloperInstructions.test.ts src/provider/NamedBrowserRouting.test.ts src/mcp/McpToolAccess.test.ts src/provider/AgentContextBudget.test.ts src/vcs/VcsDriverRegistry.test.ts
 
-      - name: Test voice titles and provider isolation
+      - &voice
+        name: Test voice titles and provider isolation
         working-directory: apps/server
         run: |
           node ../../node_modules/vite-plus/bin/vp test run --config vite.config.ts --maxWorkers=1 src/textGeneration/CodexTextGeneration.test.ts src/orchestration-v2/Adapters/CodexAdapter.test.ts src/textGeneration/TextGeneration.test.ts src/orchestration-v2/ThreadTitleRegenerationService.test.ts src/environment/ServerEnvironment.test.ts
 
-      - name: Test Windows worktree recovery
+      - &recovery
+        name: Test Windows worktree recovery
         working-directory: apps/server
         run: |
           $test = 'src/orchestration-v2/ProviderTurnStartWorkspace.test.ts'
@@ -228,7 +234,8 @@ jobs:
           }
           node ../../node_modules/vite-plus/bin/vp test run --config vite.config.ts $test -t $pattern
 
-      - name: Build the Windows x64 server
+      - &build
+        name: Build the Windows x64 server
         env:
           APP_VERSION: ${{ steps.source.outputs.version }}
         run: |
@@ -263,3 +270,52 @@ jobs:
           SHA-256 (t3.exe): $checksum
           "@
           gh release create $env:FORK_TAG $binary --repo $env:GITHUB_REPOSITORY --verify-tag --title $env:FORK_TAG --notes $notes
+
+  # Manually dispatch a sync/windows-vX.Y.Z branch to test the proposed
+  # merge with the release steps, without tag, branch or release writes.
+  verify:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'julienld/t3code' &&
+      github.event.repository.visibility == 'public' &&
+      github.actor == github.repository_owner &&
+      startsWith(github.ref, 'refs/heads/sync/windows-v')
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - *paths
+      - name: Verify the public branch and its upstream tag
+        id: source
+        run: |
+          if ($env:GITHUB_REF_NAME -cnotmatch '^sync/windows-(v[0-9]+[.][0-9]+[.][0-9]+)$') {
+            throw 'Expected a stable version on the sync branch'
+          }
+          $tag = $Matches[1]
+          git init
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git fetch --no-tags "https://github.com/$env:GITHUB_REPOSITORY.git" "$env:GITHUB_REF"
+          if ($LASTEXITCODE -or (git rev-parse FETCH_HEAD) -ne $env:GITHUB_SHA) {
+            throw 'The sync branch moved'
+          }
+          git checkout --detach $env:GITHUB_SHA
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git fetch --no-tags https://github.com/pingdotgg/t3code.git "refs/tags/$tag"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git merge-base --is-ancestor 'FETCH_HEAD^{commit}' HEAD
+          if ($LASTEXITCODE) { throw 'The sync branch does not contain the requested stable' }
+          $package = Get-Content -Raw package.json | ConvertFrom-Json
+          if ($package.engines.node -notmatch '^[0-9]+[.][0-9]+[.][0-9]+$' -or
+              $package.packageManager -notmatch '^pnpm@([0-9]+[.][0-9]+[.][0-9]+)$') {
+            throw 'Expected exact Node and pnpm versions'
+          }
+          "node=$($package.engines.node)" >> $env:GITHUB_OUTPUT
+          "pnpm=$($Matches[1])" >> $env:GITHUB_OUTPUT
+          "version=$($tag.Substring(1))" >> $env:GITHUB_OUTPUT
+      - *setup
+      - *install
+      - *routing
+      - *voice
+      - *recovery
+      - *build
