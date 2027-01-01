@@ -13,7 +13,9 @@ import { createModelSelection } from "@t3tools/shared/model";
 import { encodeSpeechWav } from "@t3tools/shared/speech";
 import { expect } from "vite-plus/test";
 
-import { ChatAttachmentId, CodexSettings, ProviderInstanceId } from "@t3tools/contracts";
+import { ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { CodexSettings } from "@t3tools/contracts/settings";
 
 import * as ServerConfig from "../config.ts";
 import { resolveAttachmentPath } from "../attachmentStore.ts";
