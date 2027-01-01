@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import type { ChildProcessSpawner } from "effect/process";
-import { TextGenerationError } from "@t3tools/contracts";
+import { TextGenerationError } from "@t3tools/contracts/git";
 import { buildCodexInitializeParams } from "../provider/CodexProvider.ts";
 
 const decodeThread = Schema.decodeUnknownEffect(

@@ -28,6 +28,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       upstream_tag: ${{ steps.release.outputs.upstream_tag }}
+      upstream_sha: ${{ steps.preflight.outputs.upstream_sha }}
       fork_tag: ${{ steps.release.outputs.fork_tag }}
       build: ${{ steps.release.outputs.build }}
     steps:
@@ -58,6 +59,42 @@ jobs:
             echo "fork_tag=$fork"
             if [[ "$existing" == true ]]; then echo "build=false"; else echo "build=true"; fi
           } >> "$GITHUB_OUTPUT"
+
+      - name: Check for source conflicts before starting Windows
+        id: preflight
+        if: steps.release.outputs.build == 'true'
+        shell: pwsh
+        env:
+          UPSTREAM_TAG: ${{ steps.release.outputs.upstream_tag }}
+        run: |
+          git clone --quiet --bare --no-tags --single-branch --branch stable --filter=blob:none "https://github.com/$env:GITHUB_REPOSITORY.git" .
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD) -ne $env:GITHUB_SHA) {
+            throw 'Could not load the queued stable commit'
+          }
+          git remote add upstream https://github.com/pingdotgg/t3code.git
+          if ($LASTEXITCODE -ne 0) { throw 'Could not configure upstream' }
+          git fetch --quiet --no-tags --filter=blob:none upstream "refs/tags/$env:UPSTREAM_TAG"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not fetch upstream stable tag' }
+          $upstream = git rev-parse 'FETCH_HEAD^{commit}'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not resolve upstream commit' }
+
+          # The first line is the merged tree, followed by paths with conflicts.
+          $result = @(git merge-tree --write-tree --name-only --no-messages HEAD $upstream)
+          $status = $LASTEXITCODE
+          if ($status -notin 0,1 -or $result[0] -notmatch '^[0-9a-f]{40}$' -or
+              ($status -eq 1 -and $result.Count -lt 2)) {
+            throw 'Could not determine merge conflicts'
+          }
+          $blocked = @($result | Select-Object -Skip 1 | Where-Object { $_ -cnotlike '.github/workflows/*' })
+          if ($blocked.Count) {
+            "## Source conflicts with $env:UPSTREAM_TAG" >> $env:GITHUB_STEP_SUMMARY
+            "Merge $upstream into stable ($env:GITHUB_SHA) manually, keeping the fork workflows." >> $env:GITHUB_STEP_SUMMARY
+            "" >> $env:GITHUB_STEP_SUMMARY
+            $blocked | ForEach-Object { "    $_" } >> $env:GITHUB_STEP_SUMMARY
+            throw "Windows build blocked by $($blocked.Count) source conflicts"
+          }
+          "upstream_sha=$upstream" >> $env:GITHUB_OUTPUT
+          exit 0
 
   windows:
     needs: select
@@ -90,12 +127,16 @@ jobs:
 
       - name: Merge the upstream stable tag
         id: source
+        env:
+          EXPECTED_UPSTREAM_SHA: ${{ needs.select.outputs.upstream_sha }}
         run: |
           $ErrorActionPreference = 'Stop'
           git fetch --no-tags https://github.com/pingdotgg/t3code.git "refs/tags/$env:UPSTREAM_TAG"
           if ($LASTEXITCODE -ne 0) { throw 'Could not fetch upstream stable tag' }
           $upstream = git rev-parse 'FETCH_HEAD^{commit}'
-          if ($LASTEXITCODE -ne 0) { throw 'Could not resolve upstream commit' }
+          if ($LASTEXITCODE -ne 0 -or $upstream -ne $env:EXPECTED_UPSTREAM_SHA) {
+            throw 'Upstream tag does not match the preflight commit'
+          }
           $version = $env:UPSTREAM_TAG.Substring(1)
           foreach ($tag in (git tag --list 'julien/v*-r*')) {
             if ($tag -match '^julien/v(\d+\.\d+\.\d+)-r\d+$' -and [version]$Matches[1] -gt [version]$version) {
@@ -113,12 +154,25 @@ jobs:
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
             git merge --no-commit --no-ff $upstream
-            git rev-parse --verify MERGE_HEAD
-            if ($LASTEXITCODE -ne 0) { throw 'Upstream merge did not start' }
-            # The fork owns its own workflow definitions.
+            if ($LASTEXITCODE -notin 0,1 -or (git rev-parse --verify MERGE_HEAD) -ne $upstream) {
+              throw 'Upstream merge did not start'
+            }
+            # Resolve only workflow index entries first. A direct restore fails
+            # for upstream edits to workflows deleted in the fork.
+            git add --update -- .github/workflows
+            if ($LASTEXITCODE -ne 0) { throw 'Could not resolve workflow entries' }
             git restore --source=HEAD --staged --worktree -- .github/workflows
             if ($LASTEXITCODE -ne 0) { throw 'Could not preserve fork workflows' }
-            if (git diff --name-only --diff-filter=U) { throw 'Upstream merge has source conflicts' }
+            git diff --cached --exit-code HEAD -- .github/workflows
+            if ($LASTEXITCODE -ne 0) { throw 'Fork workflows changed during merge' }
+            $blocked = @(git diff --name-only --diff-filter=U)
+            if ($LASTEXITCODE -ne 0) { throw 'Could not verify merge state' }
+            if ($blocked.Count) {
+              "## Source conflicts on Windows ($env:GITHUB_SHA and $upstream)" >> $env:GITHUB_STEP_SUMMARY
+              "" >> $env:GITHUB_STEP_SUMMARY
+              $blocked | ForEach-Object { "    $_" } >> $env:GITHUB_STEP_SUMMARY
+              throw 'Upstream merge has source conflicts'
+            }
             git commit -m "Merge upstream $env:UPSTREAM_TAG"
             if ($LASTEXITCODE -ne 0) { throw 'Could not commit stable merge' }
           } elseif ($LASTEXITCODE -ne 0) {
@@ -157,7 +211,7 @@ jobs:
       - name: Test browser routing and permission checks
         working-directory: apps/server
         run: |
-          node ../../node_modules/vite-plus/bin/vp test run --config vite.config.ts src/provider/CodexDeveloperInstructions.test.ts src/provider/NamedBrowserRouting.test.ts src/mcp/McpToolAccess.test.ts
+          node ../../node_modules/vite-plus/bin/vp test run --config vite.config.ts src/provider/CodexDeveloperInstructions.test.ts src/provider/NamedBrowserRouting.test.ts src/mcp/McpToolAccess.test.ts src/provider/AgentContextBudget.test.ts src/vcs/VcsDriverRegistry.test.ts
 
       - name: Test voice titles and provider isolation
         working-directory: apps/server
